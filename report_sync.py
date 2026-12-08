@@ -36,6 +36,7 @@ logger = logging.getLogger("news_alpha_report_sync")
 DEFAULT_GITHUB_REPORT_REPO = "jjangna0817-hue/news-alpha-radar-logs"
 DEFAULT_DAILY_REPORT_TIME = "15:35"
 GITHUB_API_BASE = "https://api.github.com"
+PREV_BACKFILL_MAX_RETRIES_PER_DAY = 12
 
 _BG_SYNC_LOCK = threading.Lock()
 
@@ -171,6 +172,8 @@ def get_sync_status_summary(data_dir: Path, repo_dir: Path | None = None) -> dic
         "last_synced_date": st.get("last_synced_date"),
         "last_sync_error": st.get("last_sync_error"),
         "last_daily_telegram_date": st.get("last_daily_telegram_date"),
+        "last_prev_backfill_for": st.get("last_prev_backfill_for"),
+        "prev_backfill_error": st.get("prev_backfill_error"),
     }
 
 
@@ -227,11 +230,72 @@ def _infer_skip_reason(
             return f"오후 진입마감 이후({cutoff_str}~)"
 
     win = str(rec.get("window") or "")
-    if win == "offhours":
-        return f"장전/야간 알림({open_str} 시초가 과열 또는 한도 스킵)"
+    is_pre_open = False
+    if alert_dt is not None:
+        oh, om = radar._parse_hhmm(open_str, default=(9, 8))
+        is_pre_open = alert_dt.weekday() >= 5 or (alert_dt.hour * 60 + alert_dt.minute) < (oh * 60 + om) or (
+            alert_dt.hour * 60 + alert_dt.minute
+        ) > (15 * 60 + 30)
+    if win == "offhours" or is_pre_open:
+        return f"장전/야간 알림({open_str} 대기열 미편입 또는 시초 미진입)"
     if "확산" in tier:
         return "대리확산주 차단·동시보유 한도·당일 중복 스킵"
     return "동시보유 한도·당일 중복·선도주 과열 스킵"
+
+
+OPEN_SKIP_ACTIONS = (
+    "skip_open_overheat",
+    "skip_open_below_min",
+    "skip_open_unbuyable",
+    "skip_open_slots_full",
+    "skip_open_duplicate",
+    "skip_open_other",
+)
+
+
+def _format_open_skip_hint(ev: dict[str, Any]) -> str:
+    act = str(ev.get("action") or "")
+    chg = ev.get("change_pct")
+    chg_txt = f"{float(chg):+.2f}%" if chg is not None else "-"
+    if act == "skip_open_overheat":
+        cap = ev.get("max_change_pct")
+        cap_txt = f" > +{float(cap):.1f}%" if cap is not None else ""
+        return f"시초 과열 포기({chg_txt}{cap_txt})"
+    if act == "skip_open_below_min":
+        return f"시초 하한 미달({chg_txt})"
+    if act == "skip_open_unbuyable":
+        return f"시초 체결제한({chg_txt})"
+    if act == "skip_open_slots_full":
+        return f"시초 동시보유 한도 초과({chg_txt})"
+    if act == "skip_open_duplicate":
+        return "시초 당일 중복"
+    return f"시초 진입 실패({chg_txt})"
+
+
+def _collect_open_skip_hints(data_dir: Path, target_date: str) -> dict[str, str]:
+    """09:08 장전 대기열 실제 포기 사유(trace)를 종목코드별로 수집 → 리포트 미진입 사유를 정확히 표기."""
+    path = data_dir / "trace.jsonl"
+    hints: dict[str, str] = {}
+    if not path.exists():
+        return hints
+    for raw in path.read_text(encoding="utf-8", errors="ignore").splitlines():
+        s = raw.strip()
+        if not s or target_date not in s or "skip_open_" not in s:
+            continue
+        try:
+            ev = json.loads(s)
+        except Exception:
+            continue
+        if str(ev.get("type") or "") != "paper_trade_event" or str(ev.get("action") or "") not in OPEN_SKIP_ACTIONS:
+            continue
+        ts_dt = radar.parse_iso_kst(ev.get("ts"))
+        ev_date = ts_dt.strftime("%Y-%m-%d") if ts_dt is not None else str(ev.get("ts") or "")[:10]
+        if ev_date != target_date:
+            continue
+        code = str(ev.get("code") or "").strip().zfill(6)
+        if code:
+            hints[code] = _format_open_skip_hint(ev)
+    return hints
 
 
 def _summarize_traces_for_date(data_dir: Path, target_date: str) -> dict[str, Any]:
@@ -256,6 +320,9 @@ def _summarize_traces_for_date(data_dir: Path, target_date: str) -> dict[str, An
         "substitute_buy_blocked": 0,
         "cutoff_buy_blocked": 0,
         "premarket_crash_blocked": 0,
+        "open_overheat_blocked": 0,
+        "open_slots_full_blocked": 0,
+        "open_other_blocked": 0,
         "paper_buys": 0,
         "paper_sells": 0,
         "kis_errors": 0,
@@ -324,6 +391,12 @@ def _summarize_traces_for_date(data_dir: Path, target_date: str) -> dict[str, An
                 summary["cutoff_buy_blocked"] += 1
             elif act == "skip_premarket_crash":
                 summary["premarket_crash_blocked"] += 1
+            elif act == "skip_open_overheat":
+                summary["open_overheat_blocked"] += 1
+            elif act == "skip_open_slots_full":
+                summary["open_slots_full_blocked"] += 1
+            elif act in OPEN_SKIP_ACTIONS:
+                summary["open_other_blocked"] += 1
             elif "error" in act:
                 summary["kis_errors"] += 1
 
@@ -446,6 +519,11 @@ def build_analytics_bundle(
             traded_codes_on_date.add(str(p.get("code") or "").zfill(6))
 
     perf_records = radar.PerformanceTracker(data_dir / "performance.jsonl").load_records()
+    open_skip_hints = _collect_open_skip_hints(data_dir, t_date)
+    oh_cfg, om_cfg = radar._parse_hhmm(str(at_cfg.get("autotrade_open_entry_time") or "09:08"), default=(9, 8))
+    open_entry_dt = datetime(
+        *[int(x) for x in t_date.split("-")], oh_cfg, om_cfg, tzinfo=radar.KST
+    ) if len(t_date.split("-")) == 3 else None
     today_perf_rows: list[dict[str, Any]] = []
     traded_close_rets: list[float] = []
     skipped_bullish_close_rets: list[float] = []
@@ -457,7 +535,13 @@ def build_analytics_bundle(
             continue
         code = str(r.get("code") or "").zfill(6)
         was_traded = code in traded_codes_on_date
-        skip_hint = None if was_traded else _infer_skip_reason(r, at_cfg)
+        skip_hint = None
+        if not was_traded:
+            a_dt = radar.parse_iso_kst(r.get("alert_ts"))
+            if code in open_skip_hints and open_entry_dt is not None and a_dt is not None and a_dt < open_entry_dt:
+                skip_hint = open_skip_hints[code]
+            else:
+                skip_hint = _infer_skip_reason(r, at_cfg)
         if skip_hint and radar._normalize_perf_direction(r.get("direction")) == "상승수혜":
             skip_reason_counts[skip_hint.split("(")[0]] += 1
 
@@ -580,6 +664,7 @@ def build_analytics_bundle(
             "autotrade_max_positions": at_cfg["autotrade_max_positions"],
             "autotrade_min_change_pct": at_cfg["autotrade_min_change_pct"],
             "autotrade_max_change_pct": at_cfg["autotrade_max_change_pct"],
+            "autotrade_open_max_change_pct": at_cfg.get("autotrade_open_max_change_pct"),
             "autotrade_take_profit_pct": at_cfg["autotrade_take_profit_pct"],
             "autotrade_trailing_stop_pct": at_cfg["autotrade_trailing_stop_pct"],
             "autotrade_stop_loss_pct": at_cfg["autotrade_stop_loss_pct"],
@@ -611,6 +696,8 @@ def format_ai_feedback_markdown(bundle: dict[str, Any]) -> str:
     be_flr = float(cfg.get("autotrade_breakeven_floor_pct") or 0.0)
     be_txt = f" · 본전보호 +{be_trig:.1f}%→{be_flr:+.1f}%" if be_trig > 0.0 else ""
     diff_txt = " · 2차핵심전용(확산차단)" if cfg.get("autotrade_block_diffusion") else ""
+    open_cap_v = cfg.get("autotrade_open_max_change_pct")
+    open_cap_txt = f" · 09:08 시초상한 +{float(open_cap_v):.1f}%" if open_cap_v is not None and float(open_cap_v) > 0.0 else ""
 
     lines = [
         f"# 📊 News Alpha Radar 일일 통합 성적표 ({t_date} · commit `{commit}`)",
@@ -619,7 +706,7 @@ def format_ai_feedback_markdown(bundle: dict[str, Any]) -> str:
         f"- **총 평가자산**: {int(acc.get('total_equity_krw') or 0):,}원 ({_f_pct(acc.get('total_pnl_pct'))}, 누적 실현 {int(acc.get('cumulative_realized_pnl_krw') or 0):+,}원)",
         f"- **당일 청산 성적**: {ts.get('closed_count', 0)}건 ({ts.get('wins', 0)}승 {ts.get('losses', 0)}패) | 당일 순손익 **{int(ts.get('realized_net_pnl_krw') or 0):+,}원** (평균 {_f_pct(ts.get('avg_net_pnl_pct'))})",
         f"- **보유 중 최고점 대비 반납폭**: 평균 고점 {_f_pct(ts.get('avg_peak_ret_pct'))} / 평균 반납 -{(ts.get('avg_missed_from_peak_pct') or 0.0):.2f}%p",
-        f"- **현재 적용 규칙**: 주문 {int(cfg.get('autotrade_order_amount_krw') or 0)//10000}만원 · 진입창 {cfg.get('autotrade_open_entry_time') or '09:08'}~{cfg.get('autotrade_entry_cutoff_time') or '14:00'} [{cfg.get('autotrade_min_change_pct')}% ~ +{cfg.get('autotrade_max_change_pct')}%] · 익절 +{cfg.get('autotrade_take_profit_pct')}%(트레일링 -{cfg.get('autotrade_trailing_stop_pct')}%){be_txt} · 손절 -{cfg.get('autotrade_stop_loss_pct')}%{diff_txt} · 유동성 ≥{cfg.get('min_trading_value_eok')}억",
+        f"- **현재 적용 규칙**: 주문 {int(cfg.get('autotrade_order_amount_krw') or 0)//10000}만원 · 진입창 {cfg.get('autotrade_open_entry_time') or '09:08'}~{cfg.get('autotrade_entry_cutoff_time') or '14:00'} [{cfg.get('autotrade_min_change_pct')}% ~ +{cfg.get('autotrade_max_change_pct')}%]{open_cap_txt} · 익절 +{cfg.get('autotrade_take_profit_pct')}%(트레일링 -{cfg.get('autotrade_trailing_stop_pct')}%){be_txt} · 손절 -{cfg.get('autotrade_stop_loss_pct')}%{diff_txt} · 유동성 ≥{cfg.get('min_trading_value_eok')}억",
         "",
         "## 2. 당일 청산 내역 (`paper_trades.jsonl`)",
     ]
@@ -673,6 +760,7 @@ def format_ai_feedback_markdown(bundle: dict[str, Any]) -> str:
         "## 4. 당일 필터 차단 통계 (`trace.jsonl`)",
         f"- 수집 기사 {fn.get('fresh_articles', 0)}건 / 평가 클러스터 {fn.get('clusters_evaluated', 0)}건 / 발송 알림 {fn.get('alerts_sent_in_cycles', 0)}건",
         f"- 옥석가리기 노이즈 차단 {fn.get('caution_only_blocked', 0)}건 · 대리소외주 매수 차단 {fn.get('substitute_buy_blocked', 0)}건 · 유동성 미달 {fn.get('illiquid_blocked', 0)}건 · 급등 추격 {fn.get('prepriced_blocked', 0)}건 · 24h 종목중복 {fn.get('stock_dedup_blocked', 0)}건 · 섹터한도 {fn.get('sector_limit_blocked', 0)}건",
+        f"- 09:08 장전 대기열 포기: 시초 과열 {fn.get('open_overheat_blocked', 0)}건 · 동시보유 한도 {fn.get('open_slots_full_blocked', 0)}건 · 기타 {fn.get('open_other_blocked', 0)}건",
     ])
 
     by_c = bundle.get("by_commit") or {}
@@ -933,6 +1021,92 @@ def _merge_backfill_bundle(existing: dict[str, Any], fresh: dict[str, Any]) -> d
     return merged
 
 
+def _backfill_prev_trading_day(
+    data_dir: Path,
+    eff_repo: Path,
+    cfg: dict[str, Any],
+    t_date: str,
+    ref: datetime,
+) -> list[str]:
+    """직전 거래일 리포트의 익일종가(ret_next_close)를 병합 업로드. 실패 시 예외를 그대로 올려 호출부가 재시도 판단."""
+    updated: list[str] = []
+    cur_d = date.fromisoformat(t_date)
+    prev_d = previous_trading_date(cur_d).isoformat()
+    bundle_prev_fresh = build_analytics_bundle(data_dir, eff_repo, target_date=prev_d, now=ref)
+    existing_prev = _load_local_daily_bundle(data_dir, prev_d)
+    if existing_prev is None:
+        remote_prev_bytes = _github_get_file_bytes(
+            owner_repo=cfg["repo"],
+            rel_path=f"reports/{prev_d}.json",
+            token=cfg["token"],
+        )
+        if remote_prev_bytes:
+            try:
+                parsed_prev = json.loads(remote_prev_bytes.decode("utf-8"))
+                if isinstance(parsed_prev, dict):
+                    existing_prev = parsed_prev
+            except Exception:
+                existing_prev = None
+    if existing_prev is not None and str(existing_prev.get("target_date") or "") == prev_d:
+        bundle_prev = _merge_backfill_bundle(existing_prev, bundle_prev_fresh)
+    else:
+        bundle_prev = bundle_prev_fresh
+    if bundle_prev.get("today_closed_trades") or bundle_prev.get("today_alert_vs_trade_matrix"):
+        _save_local_daily_bundle(data_dir, prev_d, bundle_prev)
+        prev_json = (json.dumps(bundle_prev, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
+        prev_md = format_ai_feedback_markdown(bundle_prev).encode("utf-8")
+        if _github_put_file(
+            owner_repo=cfg["repo"],
+            rel_path=f"reports/{prev_d}.json",
+            content_bytes=prev_json,
+            commit_message=f"report: backfill next-close {prev_d}.json",
+            token=cfg["token"],
+        ):
+            updated.append(f"reports/{prev_d}.json")
+        if _github_put_file(
+            owner_repo=cfg["repo"],
+            rel_path=f"reports/{prev_d}.md",
+            content_bytes=prev_md,
+            commit_message=f"report: backfill next-close {prev_d}.md",
+            token=cfg["token"],
+        ):
+            updated.append(f"reports/{prev_d}.md")
+    return updated
+
+
+def retry_prev_trading_day_backfill(
+    data_dir: Path,
+    repo_dir: Path | None = None,
+    *,
+    now: datetime | None = None,
+) -> bool:
+    """정기 백업 때 실패한 직전 거래일 익일종가 백필만 단독 재시도."""
+    ref = radar.StateStore._now_kst(now)
+    eff_repo = repo_dir if repo_dir is not None else Path(__file__).resolve().parent
+    cfg = resolve_github_sync_config(eff_repo)
+    if not cfg["configured"]:
+        return False
+    t_date = ref.strftime("%Y-%m-%d")
+    st = _load_sync_state(data_dir)
+    attempts = st.get("prev_backfill_attempts") if isinstance(st.get("prev_backfill_attempts"), dict) else {}
+    n_today = int(attempts.get("n") or 0) if attempts.get("date") == t_date else 0
+    if n_today >= PREV_BACKFILL_MAX_RETRIES_PER_DAY:
+        return False
+    st["prev_backfill_attempts"] = {"date": t_date, "n": n_today + 1}
+    st["last_prev_backfill_attempt_at"] = ref.isoformat()
+    try:
+        _backfill_prev_trading_day(data_dir, eff_repo, cfg, t_date, ref)
+    except Exception as exc:
+        st["prev_backfill_error"] = str(exc)[:220]
+        _save_sync_state(data_dir, st)
+        logger.warning("직전 거래일 성적표 보정 재시도 실패: %s", exc)
+        return False
+    st["last_prev_backfill_for"] = t_date
+    st["prev_backfill_error"] = None
+    _save_sync_state(data_dir, st)
+    return True
+
+
 def sync_report_to_github(
     data_dir: Path,
     repo_dir: Path | None = None,
@@ -987,51 +1161,15 @@ def sync_report_to_github(
             updated_files.append("reports/latest.json")
 
         # 직전 거래일의 익일 종가(ret_next_close) 측정값만 최신화 반영 (당시 계좌·보유·설정·필터 통계 보존)
+        # 실패 시 상태에 기록해 두고 maybe_run_daily_report_and_sync가 당일 중 재시도 (12/04→12/07 영구 누락 재발 방지)
         if include_prev_trading_day:
             try:
-                cur_d = date.fromisoformat(t_date)
-                prev_d = previous_trading_date(cur_d).isoformat()
-                bundle_prev_fresh = build_analytics_bundle(data_dir, eff_repo, target_date=prev_d, now=ref)
-                existing_prev = _load_local_daily_bundle(data_dir, prev_d)
-                if existing_prev is None:
-                    remote_prev_bytes = _github_get_file_bytes(
-                        owner_repo=cfg["repo"],
-                        rel_path=f"reports/{prev_d}.json",
-                        token=cfg["token"],
-                    )
-                    if remote_prev_bytes:
-                        try:
-                            parsed_prev = json.loads(remote_prev_bytes.decode("utf-8"))
-                            if isinstance(parsed_prev, dict):
-                                existing_prev = parsed_prev
-                        except Exception:
-                            existing_prev = None
-                if existing_prev is not None and str(existing_prev.get("target_date") or "") == prev_d:
-                    bundle_prev = _merge_backfill_bundle(existing_prev, bundle_prev_fresh)
-                else:
-                    bundle_prev = bundle_prev_fresh
-                if bundle_prev.get("today_closed_trades") or bundle_prev.get("today_alert_vs_trade_matrix"):
-                    _save_local_daily_bundle(data_dir, prev_d, bundle_prev)
-                    prev_json = (json.dumps(bundle_prev, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
-                    prev_md = format_ai_feedback_markdown(bundle_prev).encode("utf-8")
-                    if _github_put_file(
-                        owner_repo=cfg["repo"],
-                        rel_path=f"reports/{prev_d}.json",
-                        content_bytes=prev_json,
-                        commit_message=f"report: backfill next-close {prev_d}.json",
-                        token=cfg["token"],
-                    ):
-                        updated_files.append(f"reports/{prev_d}.json")
-                    if _github_put_file(
-                        owner_repo=cfg["repo"],
-                        rel_path=f"reports/{prev_d}.md",
-                        content_bytes=prev_md,
-                        commit_message=f"report: backfill next-close {prev_d}.md",
-                        token=cfg["token"],
-                    ):
-                        updated_files.append(f"reports/{prev_d}.md")
+                updated_files.extend(_backfill_prev_trading_day(data_dir, eff_repo, cfg, t_date, ref))
+                st["last_prev_backfill_for"] = t_date
+                st["prev_backfill_error"] = None
             except Exception as prev_exc:
-                logger.warning("직전 거래일 성적표 보정 업로드 스킵: %s", prev_exc)
+                st["prev_backfill_error"] = str(prev_exc)[:220]
+                logger.warning("직전 거래일 성적표 보정 업로드 실패(재시도 예정): %s", prev_exc)
 
         st["last_synced_at"] = ref.isoformat()
         st["last_synced_date"] = t_date
@@ -1126,6 +1264,13 @@ def maybe_run_daily_report_and_sync(
             st["last_eod_sync_date"] = today_str
             _save_sync_state(data_dir, st)
             out["github_synced"] = True
+
+    # 1-b) 직전 거래일 익일종가 백필이 실패했다면 당일 중 10분 간격으로 재시도
+    if sync_cfg["configured"] and st.get("last_eod_sync_date") == today_str and st.get("last_prev_backfill_for") != today_str:
+        last_try = radar.parse_iso_kst(st.get("last_prev_backfill_attempt_at"))
+        if last_try is None or (ref - last_try) >= timedelta(minutes=10):
+            retry_prev_trading_day_backfill(data_dir, eff_repo, now=ref)
+            st = _load_sync_state(data_dir)
 
     # 2) 평일 15:35~16:30 장 마감 요약 텔레그램 브리핑 (당일 실제 알림/매매가 1건 이상 있을 때만 1회 발송)
     if (
