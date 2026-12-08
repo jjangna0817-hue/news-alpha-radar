@@ -4264,6 +4264,140 @@ class TestPatch20261125Improvements(unittest.TestCase):
             self.assertEqual(funnel["substitute_buy_blocked"], 2)
 
 
+
+class TestPatch20261208OpenCapAndBackfillRetry(unittest.TestCase):
+    """v2026.12.08-p3: 09:08 장전 대기열 시초 상한 분리(+5.0%) · 시초 포기 사유 trace/리포트 표기 · 백필 재시도."""
+
+    @staticmethod
+    def _q(code: str, price: int, chg_pct: float) -> radar.StockQuote:
+        return radar.StockQuote(code, price, int(price * chg_pct / 100), chg_pct, 300000, "OPEN", "", trading_value=20_000_000_000)
+
+    def _queue(self, trader, t, code, name, score, runtime_cfg=None):
+        return trader.on_alert_candidates(
+            alert_ts=t,
+            theme_key=f"테마_{code}",
+            sector="기타",
+            title=f"{name} 수혜",
+            catalyst_score=score,
+            stocks=[{"code": code, "name": name, "direction": "상승수혜", "order_tier": "2차 파급(핵심)", "revenue_link": "본업직결"}],
+            quotes={},
+            runtime_cfg=runtime_cfg,
+            daemon_mode=True,
+        )
+
+    def test_open_cap_default_5pct_separate_from_intraday_and_skip_reasons_traced(self) -> None:
+        import paper_trader
+        import report_sync
+
+        cfg_default = paper_trader.resolve_autotrade_config({}, daemon_mode=True)
+        self.assertEqual(cfg_default["autotrade_open_max_change_pct"], 5.0)
+        self.assertEqual(cfg_default["autotrade_max_change_pct"], 2.0)
+        self.assertEqual(
+            paper_trader.resolve_autotrade_config({"autotrade_open_max_change_pct": 0}, daemon_mode=True)["autotrade_open_max_change_pct"],
+            0.0,
+        )
+
+        t_pre = datetime(2026, 12, 8, 7, 50, tzinfo=KST)
+        t_open = datetime(2026, 12, 8, 9, 9, tzinfo=KST)
+        t_mid = datetime(2026, 12, 8, 9, 33, tzinfo=KST)
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_dir = Path(tmp)
+            trader = paper_trader.PaperAutoTrader(tmp_dir, tmp_dir)
+            trace = radar.TraceLogger(tmp_dir / "trace.jsonl")
+            for code, name, score in (("100001", "갭중간", 8.9), ("100002", "갭과열", 8.7), ("100003", "갭하락", 8.5)):
+                res = self._queue(trader, t_pre, code, name, score)
+                self.assertEqual(res["action"], "queued_for_open")  # type: ignore[index]
+            radar.PerformanceTracker(tmp_dir / "performance.jsonl").record_alert(
+                alert_ts=t_pre,
+                theme_key="테마_100002",
+                sector="기타",
+                title="갭과열 수혜",
+                catalyst_score=8.7,
+                window="offhours",
+                stocks=[{"code": "100002", "name": "갭과열", "direction": "상승수혜", "order_tier": "2차 파급(핵심)", "revenue_link": "본업직결"}],
+                quotes={"100002": self._q("100002", 10000, 0.0)},
+            )
+
+            open_quotes = {
+                "100001": self._q("100001", 10380, 3.8),
+                "100002": self._q("100002", 10620, 6.2),
+                "100003": self._q("100003", 9750, -2.5),
+            }
+            tick = trader.tick_positions(
+                now=t_open,
+                daemon_mode=True,
+                fetch_quotes_fn=lambda codes: {c: open_quotes[c] for c in codes if c in open_quotes},
+                trace=trace,
+            )
+            # +3.8% 시초: 장중 상한(+2%)이었다면 폐기됐을 종목이 시초 전용 상한(+5%)으로 진입
+            self.assertEqual(tick["bought"], 1)
+            ov = trader.build_overview(now=t_open)
+            self.assertEqual([p["code"] for p in ov["positions"]], ["100001"])
+            self.assertEqual(ov["pending_open_entries"], [])
+
+            # 장중 알림은 여전히 +2.0% 상한 적용 (+3.8% → 미매수)
+            r_mid = trader.on_alert_candidates(
+                alert_ts=t_mid,
+                theme_key="장중테마",
+                sector="기타",
+                title="장중 수혜",
+                catalyst_score=8.8,
+                stocks=[{"code": "100004", "name": "장중급등", "direction": "상승수혜", "order_tier": "2차 파급(핵심)", "revenue_link": "본업직결"}],
+                quotes={"100004": self._q("100004", 10380, 3.8)},
+                daemon_mode=True,
+                trace=trace,
+            )
+            self.assertIsNone(r_mid)
+
+            funnel = report_sync._summarize_traces_for_date(tmp_dir, "2026-12-08")
+            self.assertEqual(funnel["open_overheat_blocked"], 1)
+            self.assertEqual(funnel["open_other_blocked"], 1)
+            hints = report_sync._collect_open_skip_hints(tmp_dir, "2026-12-08")
+            self.assertEqual(hints["100002"], "시초 과열 포기(+6.20% > +5.0%)")
+            self.assertEqual(hints["100003"], "시초 하한 미달(-2.50%)")
+
+            bundle = report_sync.build_analytics_bundle(tmp_dir, tmp_dir, target_date="2026-12-08", now=t_mid)
+            row = next(r for r in bundle["today_alert_vs_trade_matrix"] if r["code"] == "100002")
+            self.assertEqual(row["skip_reason_hint"], "시초 과열 포기(+6.20% > +5.0%)")
+            self.assertEqual(bundle["config_snapshot"]["autotrade_open_max_change_pct"], 5.0)
+            md = report_sync.format_ai_feedback_markdown(bundle)
+            self.assertIn("09:08 시초상한 +5.0%", md)
+            self.assertIn("09:08 장전 대기열 포기: 시초 과열 1건", md)
+
+    def test_open_cap_zero_rolls_back_to_intraday_cap_and_slots_full_traced(self) -> None:
+        import paper_trader
+        import report_sync
+
+        rcfg = {"autotrade_open_max_change_pct": 0, "autotrade_max_positions": 1}
+        t_pre = datetime(2026, 12, 8, 7, 50, tzinfo=KST)
+        t_open = datetime(2026, 12, 8, 9, 9, tzinfo=KST)
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_dir = Path(tmp)
+            trader = paper_trader.PaperAutoTrader(tmp_dir, tmp_dir)
+            trace = radar.TraceLogger(tmp_dir / "trace.jsonl")
+            for code, name, score in (("200001", "갭중간", 8.9), ("200002", "차분", 8.6), ("200003", "차분2", 8.4)):
+                self._queue(trader, t_pre, code, name, score, runtime_cfg=rcfg)
+            open_quotes = {
+                "200001": self._q("200001", 10380, 3.8),
+                "200002": self._q("200002", 10100, 1.0),
+                "200003": self._q("200003", 10050, 0.5),
+            }
+            tick = trader.tick_positions(
+                now=t_open,
+                runtime_cfg=rcfg,
+                daemon_mode=True,
+                fetch_quotes_fn=lambda codes: {c: open_quotes[c] for c in codes if c in open_quotes},
+                trace=trace,
+            )
+            self.assertEqual(tick["bought"], 1)
+            self.assertEqual([p["code"] for p in trader.build_overview(now=t_open)["positions"]], ["200002"])
+            hints = report_sync._collect_open_skip_hints(tmp_dir, "2026-12-08")
+            self.assertEqual(hints["200001"], "시초 과열 포기(+3.80% > +2.0%)")
+            self.assertEqual(hints["200003"], "시초 동시보유 한도 초과(+0.50%)")
+            funnel = report_sync._summarize_traces_for_date(tmp_dir, "2026-12-08")
+            self.assertEqual(funnel["open_slots_full_blocked"], 1)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
 

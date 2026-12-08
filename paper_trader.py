@@ -43,6 +43,8 @@ DEFAULT_ORDER_AMOUNT_KRW = 1_000_000
 DEFAULT_MAX_POSITIONS = 4
 DEFAULT_ENTRY_MIN_CHANGE_PCT = -2.0
 DEFAULT_ENTRY_MAX_CHANGE_PCT = 2.0
+# 09:08 장전 대기열 시초 진입 전용 등락률 상한 (장중 상한과 분리; 0 이하 → 장중 상한과 동일하게 적용)
+DEFAULT_OPEN_MAX_CHANGE_PCT = 5.0
 DEFAULT_TAKE_PROFIT_PCT = 5.0
 DEFAULT_TRAILING_STOP_PCT = 2.0
 DEFAULT_STOP_LOSS_PCT = 3.0
@@ -246,6 +248,13 @@ def resolve_autotrade_config(
     )
     if min_chg > max_chg:
         min_chg, max_chg = max_chg, min_chg
+    open_max_chg = float(
+        cfg["autotrade_open_max_change_pct"]
+        if cfg.get("autotrade_open_max_change_pct") is not None
+        else radar._env_float("AUTOTRADE_OPEN_MAX_CHANGE_PCT", DEFAULT_OPEN_MAX_CHANGE_PCT)
+    )
+    # 0 이하 = 분리 해제(장중 상한과 동일) → 즉시 롤백 스위치
+    open_max_chg = round(min(25.0, open_max_chg), 1) if open_max_chg > 0.0 else 0.0
 
     tp_pct = abs(
         float(
@@ -317,6 +326,7 @@ def resolve_autotrade_config(
         "autotrade_max_positions": max(1, min(15, max_pos)),
         "autotrade_min_change_pct": round(max(-15.0, min(15.0, min_chg)), 1),
         "autotrade_max_change_pct": round(max(-10.0, min(25.0, max_chg)), 1),
+        "autotrade_open_max_change_pct": open_max_chg,
         "autotrade_take_profit_pct": round(max(0.5, min(30.0, tp_pct)), 1),
         "autotrade_trailing_stop_pct": round(min(15.0, trail_pct), 1),
         "autotrade_stop_loss_pct": round(max(0.5, min(20.0, sl_pct)), 1),
@@ -752,6 +762,7 @@ class PaperAutoTrader:
         kis_client: KISPaperClient | None,
         send_fn: Callable[[str], Any] | None,
         trace: radar.TraceLogger | None,
+        max_change_override: float | None = None,
     ) -> dict[str, Any] | None:
         code = str(stock["code"]).strip().zfill(6)
         positions: dict[str, Any] = account.setdefault("positions", {})
@@ -770,7 +781,8 @@ class PaperAutoTrader:
             return None
 
         chg = float(quote.change_pct)
-        if chg < float(cfg["autotrade_min_change_pct"]) or chg > float(cfg["autotrade_max_change_pct"]):
+        max_chg_limit = float(max_change_override) if max_change_override is not None else float(cfg["autotrade_max_change_pct"])
+        if chg < float(cfg["autotrade_min_change_pct"]) or chg > max_chg_limit:
             return None
 
         eff_tv = radar.effective_trading_value_krw(quote)
@@ -1260,21 +1272,53 @@ class PaperAutoTrader:
                     if q is None or int(q.price) <= 0 or str(q.market_status or "").upper() in ("CLOSE", "CLOSED"):
                         kept_pending.append(item)
                         continue
-                    # 시초가가 이미 과열(> max_change_pct)이거나 상한가/거래정지면 미련 없이 폐기
+                    # 시초 전용 상한(기본 +5.0%; 0 이하 → 장중 상한과 동일)을 넘었거나 상한가/거래정지면 미련 없이 폐기
+                    open_cap = float(cfg.get("autotrade_open_max_change_pct") or 0.0)
+                    if open_cap <= 0.0:
+                        open_cap = float(cfg["autotrade_max_change_pct"])
+                    open_chg = float(q.change_pct)
+                    stock_info = dict(item.get("stock") or {"code": code, "name": code, "direction": "상승수혜"})
+
+                    def _emit_open_skip(action: str, **extra: Any) -> None:
+                        if trace is None:
+                            return
+                        ev = {
+                            "ts": ref.isoformat(),
+                            "type": "paper_trade_event",
+                            "action": action,
+                            "code": code,
+                            "name": str(stock_info.get("name") or code),
+                            "theme_key": str(item.get("theme_key") or ""),
+                            "change_pct": round(open_chg, 2),
+                        }
+                        ev.update(extra)
+                        trace.emit(ev)
+
                     buyable, _ = radar.assess_quote_executability(q)
-                    if not buyable or float(q.change_pct) > float(cfg["autotrade_max_change_pct"]):
+                    if not buyable:
+                        logger.info("[모의자동매매] 장전 대기 종목 체결제한으로 진입 포기: %s(%+.2f%%)", code, open_chg)
+                        _emit_open_skip("skip_open_unbuyable")
+                        dirty = True
+                        continue
+                    if open_chg > open_cap:
                         logger.info(
-                            "[모의자동매매] 장전 대기 종목 시초 과열/체결제한으로 진입 포기: %s(%+.2f%%)",
-                            code, float(q.change_pct),
+                            "[모의자동매매] 장전 대기 종목 시초 과열로 진입 포기: %s(%+.2f%% > +%.1f%%)",
+                            code, open_chg, open_cap,
                         )
+                        _emit_open_skip("skip_open_overheat", max_change_pct=open_cap)
                         dirty = True
                         continue
-                    if float(q.change_pct) < float(cfg["autotrade_min_change_pct"]):
+                    if open_chg < float(cfg["autotrade_min_change_pct"]):
+                        _emit_open_skip("skip_open_below_min", min_change_pct=float(cfg["autotrade_min_change_pct"]))
                         dirty = True
                         continue
+                    held_before = account.get("positions") or {}
+                    traded_before = set((account.get("traded_codes_by_day") or {}).get(ref.strftime("%Y-%m-%d")) or [])
+                    slots_full = len(held_before) >= int(cfg["autotrade_max_positions"])
+                    duplicate = code in held_before or code in traded_before
                     bought = self._execute_buy_locked(
                         account,
-                        stock=dict(item.get("stock") or {"code": code, "name": code, "direction": "상승수혜"}),
+                        stock=stock_info,
                         quote=q,
                         theme_key=str(item.get("theme_key") or ""),
                         sector=str(item.get("sector") or ""),
@@ -1285,9 +1329,16 @@ class PaperAutoTrader:
                         kis_client=kis_client,
                         send_fn=send_fn,
                         trace=trace,
+                        max_change_override=open_cap,
                     )
                     if bought is not None:
                         bought_cnt += 1
+                    elif duplicate:
+                        _emit_open_skip("skip_open_duplicate")
+                    elif slots_full:
+                        _emit_open_skip("skip_open_slots_full", max_positions=int(cfg["autotrade_max_positions"]))
+                    else:
+                        _emit_open_skip("skip_open_other")
                     dirty = True
                 account["pending_open_entries"] = kept_pending
 

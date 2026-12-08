@@ -158,6 +158,7 @@ def _effective_config(data_dir: Path) -> dict[str, Any]:
         "autotrade_max_positions": int(at_cfg["autotrade_max_positions"]),
         "autotrade_min_change_pct": float(at_cfg["autotrade_min_change_pct"]),
         "autotrade_max_change_pct": float(at_cfg["autotrade_max_change_pct"]),
+        "autotrade_open_max_change_pct": float(at_cfg["autotrade_open_max_change_pct"]),
         "autotrade_take_profit_pct": float(at_cfg["autotrade_take_profit_pct"]),
         "autotrade_trailing_stop_pct": float(at_cfg["autotrade_trailing_stop_pct"]),
         "autotrade_stop_loss_pct": float(at_cfg["autotrade_stop_loss_pct"]),
@@ -549,6 +550,9 @@ def validate_and_merge_config(data_dir: Path, patch: dict[str, Any]) -> dict[str
         cur["autotrade_min_change_pct"] = round(max(-15.0, min(15.0, float(patch["autotrade_min_change_pct"]))), 1)
     if "autotrade_max_change_pct" in patch:
         cur["autotrade_max_change_pct"] = round(max(-10.0, min(25.0, float(patch["autotrade_max_change_pct"]))), 1)
+    if "autotrade_open_max_change_pct" in patch:
+        _omc = float(patch["autotrade_open_max_change_pct"])
+        cur["autotrade_open_max_change_pct"] = round(min(25.0, _omc), 1) if _omc > 0.0 else 0.0
     if cur["autotrade_min_change_pct"] > cur["autotrade_max_change_pct"]:
         cur["autotrade_min_change_pct"], cur["autotrade_max_change_pct"] = (
             cur["autotrade_max_change_pct"],
@@ -1567,6 +1571,12 @@ DASHBOARD_HTML = """<!DOCTYPE html>
           </div>
           <div class="field-row">
             <div class="field">
+              <label for="at-cfg-open-max-chg">09:08 장전 대기열 시초 상한 (% — 0이면 장중 상한과 동일)</label>
+              <input id="at-cfg-open-max-chg" type="number" step="0.5" min="0" max="25" />
+            </div>
+          </div>
+          <div class="field-row">
+            <div class="field">
               <label for="at-cfg-tp">익절 트레일링 가동 목표 (+%)</label>
               <input id="at-cfg-tp" type="number" step="0.5" min="0.5" max="30" />
             </div>
@@ -2338,6 +2348,7 @@ DASHBOARD_HTML = """<!DOCTYPE html>
         document.getElementById("at-cfg-cutoff-time").value = cfg.autotrade_entry_cutoff_time || acfg.autotrade_entry_cutoff_time || "14:00";
         document.getElementById("at-cfg-min-chg").value = cfg.autotrade_min_change_pct ?? acfg.autotrade_min_change_pct ?? -2.0;
         document.getElementById("at-cfg-max-chg").value = cfg.autotrade_max_change_pct ?? acfg.autotrade_max_change_pct ?? 2.0;
+        document.getElementById("at-cfg-open-max-chg").value = cfg.autotrade_open_max_change_pct ?? acfg.autotrade_open_max_change_pct ?? 5.0;
         document.getElementById("at-cfg-tp").value = cfg.autotrade_take_profit_pct ?? acfg.autotrade_take_profit_pct ?? 5.0;
         document.getElementById("at-cfg-trail").value = cfg.autotrade_trailing_stop_pct ?? acfg.autotrade_trailing_stop_pct ?? 2.0;
         document.getElementById("at-cfg-be-trigger").value = cfg.autotrade_breakeven_trigger_pct ?? acfg.autotrade_breakeven_trigger_pct ?? 3.0;
@@ -2800,6 +2811,7 @@ DASHBOARD_HTML = """<!DOCTYPE html>
         autotrade_entry_cutoff_time: document.getElementById("at-cfg-cutoff-time").value.trim() || "14:00",
         autotrade_min_change_pct: parseFloat(document.getElementById("at-cfg-min-chg").value),
         autotrade_max_change_pct: parseFloat(document.getElementById("at-cfg-max-chg").value),
+        autotrade_open_max_change_pct: parseFloat(document.getElementById("at-cfg-open-max-chg").value),
         autotrade_take_profit_pct: parseFloat(document.getElementById("at-cfg-tp").value),
         autotrade_trailing_stop_pct: parseFloat(document.getElementById("at-cfg-trail").value),
         autotrade_breakeven_trigger_pct: parseFloat(document.getElementById("at-cfg-be-trigger").value),
