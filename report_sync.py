@@ -36,6 +36,7 @@ logger = logging.getLogger("news_alpha_report_sync")
 DEFAULT_GITHUB_REPORT_REPO = "jjangna0817-hue/news-alpha-radar-logs"
 DEFAULT_DAILY_REPORT_TIME = "15:35"
 GITHUB_API_BASE = "https://api.github.com"
+PREV_BACKFILL_MAX_RETRIES_PER_DAY = 12
 
 _BG_SYNC_LOCK = threading.Lock()
 
@@ -171,6 +172,8 @@ def get_sync_status_summary(data_dir: Path, repo_dir: Path | None = None) -> dic
         "last_synced_date": st.get("last_synced_date"),
         "last_sync_error": st.get("last_sync_error"),
         "last_daily_telegram_date": st.get("last_daily_telegram_date"),
+        "last_prev_backfill_for": st.get("last_prev_backfill_for"),
+        "prev_backfill_error": st.get("prev_backfill_error"),
     }
 
 
@@ -1018,6 +1021,92 @@ def _merge_backfill_bundle(existing: dict[str, Any], fresh: dict[str, Any]) -> d
     return merged
 
 
+def _backfill_prev_trading_day(
+    data_dir: Path,
+    eff_repo: Path,
+    cfg: dict[str, Any],
+    t_date: str,
+    ref: datetime,
+) -> list[str]:
+    """직전 거래일 리포트의 익일종가(ret_next_close)를 병합 업로드. 실패 시 예외를 그대로 올려 호출부가 재시도 판단."""
+    updated: list[str] = []
+    cur_d = date.fromisoformat(t_date)
+    prev_d = previous_trading_date(cur_d).isoformat()
+    bundle_prev_fresh = build_analytics_bundle(data_dir, eff_repo, target_date=prev_d, now=ref)
+    existing_prev = _load_local_daily_bundle(data_dir, prev_d)
+    if existing_prev is None:
+        remote_prev_bytes = _github_get_file_bytes(
+            owner_repo=cfg["repo"],
+            rel_path=f"reports/{prev_d}.json",
+            token=cfg["token"],
+        )
+        if remote_prev_bytes:
+            try:
+                parsed_prev = json.loads(remote_prev_bytes.decode("utf-8"))
+                if isinstance(parsed_prev, dict):
+                    existing_prev = parsed_prev
+            except Exception:
+                existing_prev = None
+    if existing_prev is not None and str(existing_prev.get("target_date") or "") == prev_d:
+        bundle_prev = _merge_backfill_bundle(existing_prev, bundle_prev_fresh)
+    else:
+        bundle_prev = bundle_prev_fresh
+    if bundle_prev.get("today_closed_trades") or bundle_prev.get("today_alert_vs_trade_matrix"):
+        _save_local_daily_bundle(data_dir, prev_d, bundle_prev)
+        prev_json = (json.dumps(bundle_prev, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
+        prev_md = format_ai_feedback_markdown(bundle_prev).encode("utf-8")
+        if _github_put_file(
+            owner_repo=cfg["repo"],
+            rel_path=f"reports/{prev_d}.json",
+            content_bytes=prev_json,
+            commit_message=f"report: backfill next-close {prev_d}.json",
+            token=cfg["token"],
+        ):
+            updated.append(f"reports/{prev_d}.json")
+        if _github_put_file(
+            owner_repo=cfg["repo"],
+            rel_path=f"reports/{prev_d}.md",
+            content_bytes=prev_md,
+            commit_message=f"report: backfill next-close {prev_d}.md",
+            token=cfg["token"],
+        ):
+            updated.append(f"reports/{prev_d}.md")
+    return updated
+
+
+def retry_prev_trading_day_backfill(
+    data_dir: Path,
+    repo_dir: Path | None = None,
+    *,
+    now: datetime | None = None,
+) -> bool:
+    """정기 백업 때 실패한 직전 거래일 익일종가 백필만 단독 재시도."""
+    ref = radar.StateStore._now_kst(now)
+    eff_repo = repo_dir if repo_dir is not None else Path(__file__).resolve().parent
+    cfg = resolve_github_sync_config(eff_repo)
+    if not cfg["configured"]:
+        return False
+    t_date = ref.strftime("%Y-%m-%d")
+    st = _load_sync_state(data_dir)
+    attempts = st.get("prev_backfill_attempts") if isinstance(st.get("prev_backfill_attempts"), dict) else {}
+    n_today = int(attempts.get("n") or 0) if attempts.get("date") == t_date else 0
+    if n_today >= PREV_BACKFILL_MAX_RETRIES_PER_DAY:
+        return False
+    st["prev_backfill_attempts"] = {"date": t_date, "n": n_today + 1}
+    st["last_prev_backfill_attempt_at"] = ref.isoformat()
+    try:
+        _backfill_prev_trading_day(data_dir, eff_repo, cfg, t_date, ref)
+    except Exception as exc:
+        st["prev_backfill_error"] = str(exc)[:220]
+        _save_sync_state(data_dir, st)
+        logger.warning("직전 거래일 성적표 보정 재시도 실패: %s", exc)
+        return False
+    st["last_prev_backfill_for"] = t_date
+    st["prev_backfill_error"] = None
+    _save_sync_state(data_dir, st)
+    return True
+
+
 def sync_report_to_github(
     data_dir: Path,
     repo_dir: Path | None = None,
@@ -1072,51 +1161,15 @@ def sync_report_to_github(
             updated_files.append("reports/latest.json")
 
         # 직전 거래일의 익일 종가(ret_next_close) 측정값만 최신화 반영 (당시 계좌·보유·설정·필터 통계 보존)
+        # 실패 시 상태에 기록해 두고 maybe_run_daily_report_and_sync가 당일 중 재시도 (12/04→12/07 영구 누락 재발 방지)
         if include_prev_trading_day:
             try:
-                cur_d = date.fromisoformat(t_date)
-                prev_d = previous_trading_date(cur_d).isoformat()
-                bundle_prev_fresh = build_analytics_bundle(data_dir, eff_repo, target_date=prev_d, now=ref)
-                existing_prev = _load_local_daily_bundle(data_dir, prev_d)
-                if existing_prev is None:
-                    remote_prev_bytes = _github_get_file_bytes(
-                        owner_repo=cfg["repo"],
-                        rel_path=f"reports/{prev_d}.json",
-                        token=cfg["token"],
-                    )
-                    if remote_prev_bytes:
-                        try:
-                            parsed_prev = json.loads(remote_prev_bytes.decode("utf-8"))
-                            if isinstance(parsed_prev, dict):
-                                existing_prev = parsed_prev
-                        except Exception:
-                            existing_prev = None
-                if existing_prev is not None and str(existing_prev.get("target_date") or "") == prev_d:
-                    bundle_prev = _merge_backfill_bundle(existing_prev, bundle_prev_fresh)
-                else:
-                    bundle_prev = bundle_prev_fresh
-                if bundle_prev.get("today_closed_trades") or bundle_prev.get("today_alert_vs_trade_matrix"):
-                    _save_local_daily_bundle(data_dir, prev_d, bundle_prev)
-                    prev_json = (json.dumps(bundle_prev, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
-                    prev_md = format_ai_feedback_markdown(bundle_prev).encode("utf-8")
-                    if _github_put_file(
-                        owner_repo=cfg["repo"],
-                        rel_path=f"reports/{prev_d}.json",
-                        content_bytes=prev_json,
-                        commit_message=f"report: backfill next-close {prev_d}.json",
-                        token=cfg["token"],
-                    ):
-                        updated_files.append(f"reports/{prev_d}.json")
-                    if _github_put_file(
-                        owner_repo=cfg["repo"],
-                        rel_path=f"reports/{prev_d}.md",
-                        content_bytes=prev_md,
-                        commit_message=f"report: backfill next-close {prev_d}.md",
-                        token=cfg["token"],
-                    ):
-                        updated_files.append(f"reports/{prev_d}.md")
+                updated_files.extend(_backfill_prev_trading_day(data_dir, eff_repo, cfg, t_date, ref))
+                st["last_prev_backfill_for"] = t_date
+                st["prev_backfill_error"] = None
             except Exception as prev_exc:
-                logger.warning("직전 거래일 성적표 보정 업로드 스킵: %s", prev_exc)
+                st["prev_backfill_error"] = str(prev_exc)[:220]
+                logger.warning("직전 거래일 성적표 보정 업로드 실패(재시도 예정): %s", prev_exc)
 
         st["last_synced_at"] = ref.isoformat()
         st["last_synced_date"] = t_date
@@ -1211,6 +1264,13 @@ def maybe_run_daily_report_and_sync(
             st["last_eod_sync_date"] = today_str
             _save_sync_state(data_dir, st)
             out["github_synced"] = True
+
+    # 1-b) 직전 거래일 익일종가 백필이 실패했다면 당일 중 10분 간격으로 재시도
+    if sync_cfg["configured"] and st.get("last_eod_sync_date") == today_str and st.get("last_prev_backfill_for") != today_str:
+        last_try = radar.parse_iso_kst(st.get("last_prev_backfill_attempt_at"))
+        if last_try is None or (ref - last_try) >= timedelta(minutes=10):
+            retry_prev_trading_day_backfill(data_dir, eff_repo, now=ref)
+            st = _load_sync_state(data_dir)
 
     # 2) 평일 15:35~16:30 장 마감 요약 텔레그램 브리핑 (당일 실제 알림/매매가 1건 이상 있을 때만 1회 발송)
     if (

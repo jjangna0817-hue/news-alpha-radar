@@ -4397,6 +4397,43 @@ class TestPatch20261208OpenCapAndBackfillRetry(unittest.TestCase):
             funnel = report_sync._summarize_traces_for_date(tmp_dir, "2026-12-08")
             self.assertEqual(funnel["open_slots_full_blocked"], 1)
 
+    def test_failed_prev_day_backfill_is_retried_with_throttle(self) -> None:
+        import report_sync
+
+        fake_cfg = {"configured": True, "repo": "jjangna0817-hue/news-alpha-radar-logs", "token": "t", "token_masked": "t"}
+        calls: list[str] = []
+
+        def flaky_backfill(data_dir, eff_repo, cfg, t_date, ref):
+            calls.append(ref.strftime("%H:%M"))
+            if len(calls) <= 2:
+                raise RuntimeError("GitHub 조회 오류 (HTTP 502): bad gateway")
+            return ["reports/2026-12-04.json"]
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_dir = Path(tmp)
+            with mock.patch.object(report_sync, "resolve_github_sync_config", return_value=fake_cfg), \
+                    mock.patch.object(report_sync, "_github_put_file", return_value=False), \
+                    mock.patch.object(report_sync, "_backfill_prev_trading_day", side_effect=flaky_backfill):
+                t0 = datetime(2026, 12, 7, 15, 40, tzinfo=KST)
+                out = report_sync.maybe_run_daily_report_and_sync(tmp_dir, tmp_dir, now=t0, daemon_mode=True)
+                self.assertTrue(out["github_synced"])
+                st = report_sync._load_sync_state(tmp_dir)
+                self.assertNotEqual(st.get("last_prev_backfill_for"), "2026-12-07")
+                self.assertIn("502", st.get("prev_backfill_error") or "")
+                self.assertEqual(len(calls), 2)  # 정기 백업 1회 + 즉시 재시도 1회
+
+                report_sync.maybe_run_daily_report_and_sync(tmp_dir, tmp_dir, now=t0 + timedelta(minutes=5), daemon_mode=True)
+                self.assertEqual(len(calls), 2)  # 10분 간격 스로틀
+
+                report_sync.maybe_run_daily_report_and_sync(tmp_dir, tmp_dir, now=t0 + timedelta(minutes=11), daemon_mode=True)
+                self.assertEqual(len(calls), 3)
+                st = report_sync._load_sync_state(tmp_dir)
+                self.assertEqual(st.get("last_prev_backfill_for"), "2026-12-07")
+                self.assertIsNone(st.get("prev_backfill_error"))
+
+                report_sync.maybe_run_daily_report_and_sync(tmp_dir, tmp_dir, now=t0 + timedelta(minutes=30), daemon_mode=True)
+                self.assertEqual(len(calls), 3)  # 성공 후 추가 시도 없음
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
