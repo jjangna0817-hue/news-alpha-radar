@@ -165,6 +165,8 @@ def _effective_config(data_dir: Path) -> dict[str, Any]:
         "autotrade_stop_loss_pct": float(at_cfg["autotrade_stop_loss_pct"]),
         "autotrade_breakeven_trigger_pct": float(at_cfg["autotrade_breakeven_trigger_pct"]),
         "autotrade_breakeven_floor_pct": float(at_cfg["autotrade_breakeven_floor_pct"]),
+        "autotrade_mid_lock_trigger_pct": float(at_cfg["autotrade_mid_lock_trigger_pct"]),
+        "autotrade_mid_lock_floor_pct": float(at_cfg["autotrade_mid_lock_floor_pct"]),
         "autotrade_open_entry_time": str(at_cfg["autotrade_open_entry_time"]),
         "autotrade_entry_cutoff_time": str(at_cfg["autotrade_entry_cutoff_time"]),
         "autotrade_eod_exit_enabled": bool(at_cfg["autotrade_eod_exit_enabled"]),
@@ -573,6 +575,12 @@ def validate_and_merge_config(data_dir: Path, patch: dict[str, Any]) -> dict[str
         cur["autotrade_breakeven_floor_pct"] = round(max(-5.0, min(10.0, float(patch["autotrade_breakeven_floor_pct"]))), 1)
     if float(cur.get("autotrade_breakeven_trigger_pct") or 0.0) > 0.0 and float(cur.get("autotrade_breakeven_floor_pct") or 0.0) >= float(cur["autotrade_breakeven_trigger_pct"]):
         cur["autotrade_breakeven_floor_pct"] = round(max(-5.0, float(cur["autotrade_breakeven_trigger_pct"]) - 0.5), 1)
+    if "autotrade_mid_lock_trigger_pct" in patch:
+        cur["autotrade_mid_lock_trigger_pct"] = round(min(25.0, abs(float(patch["autotrade_mid_lock_trigger_pct"]))), 1)
+    if "autotrade_mid_lock_floor_pct" in patch:
+        cur["autotrade_mid_lock_floor_pct"] = round(max(-5.0, min(15.0, float(patch["autotrade_mid_lock_floor_pct"]))), 1)
+    if float(cur.get("autotrade_mid_lock_trigger_pct") or 0.0) > 0.0 and float(cur.get("autotrade_mid_lock_floor_pct") or 0.0) >= float(cur["autotrade_mid_lock_trigger_pct"]):
+        cur["autotrade_mid_lock_floor_pct"] = round(max(-5.0, float(cur["autotrade_mid_lock_trigger_pct"]) - 0.5), 1)
     if "autotrade_open_entry_time" in patch:
         oh, om = radar._parse_hhmm(str(patch["autotrade_open_entry_time"]), default=(9, 8))
         open_m = max(9 * 60, min(14 * 60, oh * 60 + om))
@@ -1606,6 +1614,16 @@ DASHBOARD_HTML = """<!DOCTYPE html>
           </div>
           <div class="field-row">
             <div class="field">
+              <label for="at-cfg-mid-trigger">중간 이익잠금 가동 기준 (+%, 0=비활성)</label>
+              <input id="at-cfg-mid-trigger" type="number" step="0.5" min="0" max="25" />
+            </div>
+            <div class="field">
+              <label for="at-cfg-mid-floor">중간 이익잠금 청산선 (+% 이하 이탈 시 매도)</label>
+              <input id="at-cfg-mid-floor" type="number" step="0.1" min="-5" max="15" />
+            </div>
+          </div>
+          <div class="field-row">
+            <div class="field">
               <label for="at-cfg-sl">칼손절 기준 (-%)</label>
               <input id="at-cfg-sl" type="number" step="0.5" min="0.5" max="20" />
             </div>
@@ -2363,6 +2381,8 @@ DASHBOARD_HTML = """<!DOCTYPE html>
         document.getElementById("at-cfg-trail").value = cfg.autotrade_trailing_stop_pct ?? acfg.autotrade_trailing_stop_pct ?? 2.0;
         document.getElementById("at-cfg-be-trigger").value = cfg.autotrade_breakeven_trigger_pct ?? acfg.autotrade_breakeven_trigger_pct ?? 3.0;
         document.getElementById("at-cfg-be-floor").value = cfg.autotrade_breakeven_floor_pct ?? acfg.autotrade_breakeven_floor_pct ?? 0.3;
+        document.getElementById("at-cfg-mid-trigger").value = cfg.autotrade_mid_lock_trigger_pct ?? acfg.autotrade_mid_lock_trigger_pct ?? 4.0;
+        document.getElementById("at-cfg-mid-floor").value = cfg.autotrade_mid_lock_floor_pct ?? acfg.autotrade_mid_lock_floor_pct ?? 1.5;
         document.getElementById("at-cfg-sl").value = cfg.autotrade_stop_loss_pct ?? acfg.autotrade_stop_loss_pct ?? 3.0;
         document.getElementById("at-cfg-eod-enabled").value = (cfg.autotrade_eod_exit_enabled ?? acfg.autotrade_eod_exit_enabled ?? true) ? "true" : "false";
         document.getElementById("at-cfg-eod-time").value = cfg.autotrade_eod_exit_time || acfg.autotrade_eod_exit_time || "15:15";
@@ -2827,6 +2847,8 @@ DASHBOARD_HTML = """<!DOCTYPE html>
         autotrade_trailing_stop_pct: parseFloat(document.getElementById("at-cfg-trail").value),
         autotrade_breakeven_trigger_pct: parseFloat(document.getElementById("at-cfg-be-trigger").value),
         autotrade_breakeven_floor_pct: parseFloat(document.getElementById("at-cfg-be-floor").value),
+        autotrade_mid_lock_trigger_pct: parseFloat(document.getElementById("at-cfg-mid-trigger").value),
+        autotrade_mid_lock_floor_pct: parseFloat(document.getElementById("at-cfg-mid-floor").value),
         autotrade_stop_loss_pct: parseFloat(document.getElementById("at-cfg-sl").value),
         autotrade_eod_exit_enabled: document.getElementById("at-cfg-eod-enabled").value === "true",
         autotrade_eod_exit_time: document.getElementById("at-cfg-eod-time").value.trim() || "15:15",

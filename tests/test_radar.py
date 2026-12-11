@@ -4565,6 +4565,127 @@ class TestPatch20261211PartialRevenueAndMidLock(unittest.TestCase):
             self.assertIn("본업직결전용(부분연관차단)", md)
             self.assertIn("부분연관 매수 차단 3건", md)
 
+    def test_mid_profit_lock_protects_4pct_giveback_without_touching_3pct_or_5pct_runners(self) -> None:
+        import paper_trader
+        import report_sync
+
+        cfg = paper_trader.resolve_autotrade_config()
+        self.assertEqual(cfg["autotrade_mid_lock_trigger_pct"], 4.0)
+        self.assertEqual(cfg["autotrade_mid_lock_floor_pct"], 1.5)
+
+        t_buy = datetime(2026, 12, 11, 9, 20, tzinfo=KST)
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_dir = Path(tmp)
+            trader = paper_trader.PaperAutoTrader(tmp_dir, tmp_dir)
+
+            with mock.patch.object(report_sync, "try_background_github_sync"):
+                # Buy 3 본업직결 core positions:
+                # A (300001): reaches +3.4%, dips to +1.2% -> stays open (only breakeven +0.3% armed!)
+                # B (300002): reaches +4.5%, dips to +1.4% -> exits via 중간이익잠금 청산 with positive net profit!
+                # C (300003): reaches +6.0%, dips to +4.5% -> stays open; dips to +3.8% -> exits via 트레일링 익절!
+                for idx, (code, name) in enumerate((("300001", "이녹스형"), ("300002", "나노팀형"), ("300003", "디케이락형"))):
+                    res = trader.on_alert_candidates(
+                        alert_ts=t_buy + timedelta(minutes=idx),
+                        theme_key=f"테마_{code}",
+                        sector="반도체",
+                        title=f"{name} 본업 수혜",
+                        catalyst_score=8.5,
+                        stocks=[{"code": code, "name": name, "direction": "상승수혜", "order_tier": "2차 파급(핵심)", "revenue_link": "본업직결"}],
+                        quotes={code: self._q(code, 10000, 0.5)},
+                        runtime_cfg={"autotrade_max_positions": 6},
+                        daemon_mode=True,
+                    )
+                    self.assertIsNotNone(res)
+
+                acc = trader.load_account(t_buy)
+                bp_a = int(acc["positions"]["300001"]["avg_buy_price"])
+                bp_b = int(acc["positions"]["300002"]["avg_buy_price"])
+                bp_c = int(acc["positions"]["300003"]["avg_buy_price"])
+
+                # Step 1: A hits +3.4%, B hits +4.5%, C hits +6.0%
+                q_step1 = {
+                    "300001": self._q("300001", round(bp_a * 1.034), 3.4),
+                    "300002": self._q("300002", round(bp_b * 1.045), 4.5),
+                    "300003": self._q("300003", round(bp_c * 1.060), 6.0),
+                }
+                r1 = trader.tick_positions(
+                    now=t_buy + timedelta(minutes=15),
+                    runtime_cfg={"autotrade_max_positions": 6},
+                    daemon_mode=True,
+                    fetch_quotes_fn=lambda codes: {c: q_step1[c] for c in codes if c in q_step1},
+                )
+                self.assertEqual(r1["sold"], 0)
+                acc1 = trader.load_account(t_buy + timedelta(minutes=15))
+                self.assertTrue(acc1["positions"]["300001"]["breakeven_armed"])
+                self.assertFalse(acc1["positions"]["300001"]["mid_lock_armed"])
+                self.assertTrue(acc1["positions"]["300002"]["mid_lock_armed"])
+                self.assertFalse(acc1["positions"]["300002"]["trailing_armed"])
+                self.assertTrue(acc1["positions"]["300003"]["trailing_armed"])
+
+                # Step 2: A pulls back to +1.2% (above +0.3%), B pulls back to +1.4% (<= +1.5% mid floor), C pulls back to +4.6% (< 2% pullback)
+                q_step2 = {
+                    "300001": self._q("300001", round(bp_a * 1.012), 1.2),
+                    "300002": self._q("300002", round(bp_b * 1.014), 1.4),
+                    "300003": self._q("300003", round(bp_c * 1.046), 4.6),
+                }
+                r2 = trader.tick_positions(
+                    now=t_buy + timedelta(minutes=30),
+                    runtime_cfg={"autotrade_max_positions": 6},
+                    daemon_mode=True,
+                    fetch_quotes_fn=lambda codes: {c: q_step2[c] for c in codes if c in q_step2},
+                )
+                self.assertEqual(r2["sold"], 1)
+                trades = trader.load_trades()
+                self.assertEqual(len(trades), 1)
+                self.assertEqual(trades[0]["code"], "300002")
+                self.assertIn("중간이익잠금 청산", trades[0]["exit_reason"])
+                self.assertGreater(trades[0]["net_pnl_krw"], 0)
+
+                # Step 3: C pulls back >2% from +6.0% peak (to +3.8%) -> exits via 트레일링 익절; A still held!
+                q_step3 = {
+                    "300001": self._q("300001", round(bp_a * 1.018), 1.8),
+                    "300003": self._q("300003", round(bp_c * 1.038), 3.8),
+                }
+                r3 = trader.tick_positions(
+                    now=t_buy + timedelta(minutes=45),
+                    runtime_cfg={"autotrade_max_positions": 6},
+                    daemon_mode=True,
+                    fetch_quotes_fn=lambda codes: {c: q_step3[c] for c in codes if c in q_step3},
+                )
+                self.assertEqual(r3["sold"], 1)
+                latest_tr = trader.load_trades()[0]
+                self.assertEqual(latest_tr["code"], "300003")
+                self.assertIn("트레일링 익절", latest_tr["exit_reason"])
+                self.assertIn("300001", trader.load_account(t_buy + timedelta(minutes=45))["positions"])
+
+                # Step 4: Instant rollback via autotrade_mid_lock_trigger_pct=0 disables mid profit-lock
+                r_rb = trader.on_alert_candidates(
+                    alert_ts=t_buy + timedelta(minutes=50),
+                    theme_key="테마_롤백",
+                    sector="반도체",
+                    title="롤백 검증",
+                    catalyst_score=8.5,
+                    stocks=[{"code": "300004", "name": "롤백주", "direction": "상승수혜", "order_tier": "2차 파급(핵심)", "revenue_link": "본업직결"}],
+                    quotes={"300004": self._q("300004", 10000, 0.5)},
+                    runtime_cfg={"autotrade_mid_lock_trigger_pct": 0},
+                    daemon_mode=True,
+                )
+                self.assertIsNotNone(r_rb)
+                bp_d = int(trader.load_account(t_buy + timedelta(minutes=50))["positions"]["300004"]["avg_buy_price"])
+                for mins, mult in ((55, 1.045), (60, 1.012)):
+                    q_rb = {"300001": self._q("300001", round(bp_a * 1.018), 1.8), "300004": self._q("300004", round(bp_d * mult), 1.2)}
+                    res_rb = trader.tick_positions(
+                        now=t_buy + timedelta(minutes=mins),
+                        runtime_cfg={"autotrade_mid_lock_trigger_pct": 0},
+                        daemon_mode=True,
+                        fetch_quotes_fn=lambda codes, _q=q_rb: {c: _q[c] for c in codes if c in _q},
+                    )
+                    self.assertEqual(res_rb["sold"], 0)
+
+            bundle = report_sync.build_analytics_bundle(tmp_dir, tmp_dir, target_date="2026-12-11", now=t_buy + timedelta(minutes=65))
+            self.assertEqual(bundle["config_snapshot"]["autotrade_mid_lock_trigger_pct"], 4.0)
+            self.assertIn("중간잠금 +4.0%→+1.5%", report_sync.format_ai_feedback_markdown(bundle))
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

@@ -50,6 +50,8 @@ DEFAULT_TRAILING_STOP_PCT = 2.0
 DEFAULT_STOP_LOSS_PCT = 3.0
 DEFAULT_BREAKEVEN_TRIGGER_PCT = 3.0
 DEFAULT_BREAKEVEN_FLOOR_PCT = 0.3
+DEFAULT_MID_LOCK_TRIGGER_PCT = 4.0
+DEFAULT_MID_LOCK_FLOOR_PCT = 1.5
 DEFAULT_OPEN_ENTRY_TIME = "09:08"
 DEFAULT_ENTRY_CUTOFF_TIME = "14:00"
 DEFAULT_EOD_EXIT_ENABLED = True
@@ -309,6 +311,25 @@ def resolve_autotrade_config(
     be_floor_pct = round(max(-5.0, min(10.0, be_floor_pct)), 1)
     if be_trigger_pct > 0.0 and be_floor_pct >= be_trigger_pct:
         be_floor_pct = round(max(-5.0, be_trigger_pct - 0.5), 1)
+    mid_trigger_pct = max(
+        0.0,
+        abs(
+            float(
+                cfg["autotrade_mid_lock_trigger_pct"]
+                if cfg.get("autotrade_mid_lock_trigger_pct") is not None
+                else radar._env_float("AUTOTRADE_MID_LOCK_TRIGGER_PCT", DEFAULT_MID_LOCK_TRIGGER_PCT)
+            )
+        ),
+    )
+    mid_floor_pct = float(
+        cfg["autotrade_mid_lock_floor_pct"]
+        if cfg.get("autotrade_mid_lock_floor_pct") is not None
+        else radar._env_float("AUTOTRADE_MID_LOCK_FLOOR_PCT", DEFAULT_MID_LOCK_FLOOR_PCT)
+    )
+    mid_trigger_pct = round(min(25.0, mid_trigger_pct), 1)
+    mid_floor_pct = round(max(-5.0, min(15.0, mid_floor_pct)), 1)
+    if mid_trigger_pct > 0.0 and mid_floor_pct >= mid_trigger_pct:
+        mid_floor_pct = round(max(-5.0, mid_trigger_pct - 0.5), 1)
     min_tv_eok = max(
         0.0,
         float(
@@ -343,6 +364,8 @@ def resolve_autotrade_config(
         "autotrade_stop_loss_pct": round(max(0.5, min(20.0, sl_pct)), 1),
         "autotrade_breakeven_trigger_pct": be_trigger_pct,
         "autotrade_breakeven_floor_pct": be_floor_pct,
+        "autotrade_mid_lock_trigger_pct": mid_trigger_pct,
+        "autotrade_mid_lock_floor_pct": mid_floor_pct,
         "autotrade_open_entry_time": f"{oh:02d}:{om:02d}",
         "autotrade_entry_cutoff_time": f"{ch:02d}:{cm:02d}",
         "autotrade_eod_exit_enabled": eod_enabled,
@@ -866,6 +889,7 @@ class PaperAutoTrader:
             "highest_price": fill_price,
             "peak_ret_pct": 0.0,
             "breakeven_armed": False,
+            "mid_lock_armed": False,
             "trailing_armed": False,
             "entry_change_pct": round(chg, 2),
             "entry_ts": now_dt.isoformat(),
@@ -1397,6 +1421,12 @@ class PaperAutoTrader:
                 if cfg.get("autotrade_breakeven_floor_pct") is not None
                 else DEFAULT_BREAKEVEN_FLOOR_PCT
             )
+            mid_trigger_pct = float(cfg.get("autotrade_mid_lock_trigger_pct") or 0.0)
+            mid_floor_pct = float(
+                cfg["autotrade_mid_lock_floor_pct"]
+                if cfg.get("autotrade_mid_lock_floor_pct") is not None
+                else DEFAULT_MID_LOCK_FLOOR_PCT
+            )
 
             for code in list((account.get("positions") or {}).keys()):
                 pos = account["positions"][code]
@@ -1430,6 +1460,14 @@ class PaperAutoTrader:
                         pos["name"], code, peak_ret_pct, be_trigger_pct, be_floor_pct,
                     )
 
+                if mid_trigger_pct > 0.0 and not pos.get("mid_lock_armed") and peak_ret_pct >= mid_trigger_pct:
+                    pos["mid_lock_armed"] = True
+                    dirty = True
+                    logger.info(
+                        "[모의자동매매] 중간 이익잠금 가동: %s(%s) 고점 +%.2f%% (기준 +%.1f%% → 잠금선 %+.1f%%)",
+                        pos["name"], code, peak_ret_pct, mid_trigger_pct, mid_floor_pct,
+                    )
+
                 if not pos.get("trailing_armed") and peak_ret_pct >= tp_pct:
                     pos["trailing_armed"] = True
                     dirty = True
@@ -1448,6 +1486,8 @@ class PaperAutoTrader:
                     lock_floor = max(0.5, tp_pct - trail_pct)
                     if pullback_pct >= trail_pct or cur_ret_pct <= lock_floor:
                         exit_reason = f"트레일링 익절(고점 +{peak_ret_pct:.1f}% → {cur_ret_pct:+.1f}%)"
+                elif mid_trigger_pct > 0.0 and pos.get("mid_lock_armed") and cur_ret_pct <= mid_floor_pct:
+                    exit_reason = f"중간이익잠금 청산(고점 +{peak_ret_pct:.1f}% → {cur_ret_pct:+.1f}%)"
                 elif be_trigger_pct > 0.0 and pos.get("breakeven_armed") and cur_ret_pct <= be_floor_pct:
                     exit_reason = f"본전보호 청산(고점 +{peak_ret_pct:.1f}% → {cur_ret_pct:+.1f}%)"
 
