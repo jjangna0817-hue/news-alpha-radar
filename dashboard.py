@@ -154,6 +154,7 @@ def _effective_config(data_dir: Path) -> dict[str, Any]:
         "autotrade_enabled": bool(at_cfg["autotrade_enabled"]),
         "autotrade_only_second_order": bool(at_cfg["autotrade_only_second_order"]),
         "autotrade_block_diffusion": bool(at_cfg["autotrade_block_diffusion"]),
+        "autotrade_block_partial_revenue": bool(at_cfg["autotrade_block_partial_revenue"]),
         "autotrade_order_amount_krw": int(at_cfg["autotrade_order_amount_krw"]),
         "autotrade_max_positions": int(at_cfg["autotrade_max_positions"]),
         "autotrade_min_change_pct": float(at_cfg["autotrade_min_change_pct"]),
@@ -542,6 +543,8 @@ def validate_and_merge_config(data_dir: Path, patch: dict[str, Any]) -> dict[str
         cur["autotrade_only_second_order"] = bool(patch["autotrade_only_second_order"])
     if "autotrade_block_diffusion" in patch:
         cur["autotrade_block_diffusion"] = bool(patch["autotrade_block_diffusion"])
+    if "autotrade_block_partial_revenue" in patch:
+        cur["autotrade_block_partial_revenue"] = bool(patch["autotrade_block_partial_revenue"])
     if "autotrade_order_amount_krw" in patch:
         cur["autotrade_order_amount_krw"] = max(100_000, min(50_000_000, int(patch["autotrade_order_amount_krw"])))
     if "autotrade_max_positions" in patch:
@@ -1537,7 +1540,13 @@ DASHBOARD_HTML = """<!DOCTYPE html>
                 <option value="false">꺼짐 — 2차 확산 단독 알림도 허용</option>
               </select>
             </div>
-            <div class="field"></div>
+            <div class="field">
+              <label for="at-cfg-block-partial">2차 핵심 중 부분연관 종목 차단</label>
+              <select id="at-cfg-block-partial">
+                <option value="true">켜짐 — 본업직결 핵심주만 자동매수 · 부분연관 차단 (권장)</option>
+                <option value="false">꺼짐 — 2차 핵심 부분연관 종목도 허용</option>
+              </select>
+            </div>
           </div>
           <div class="field-row">
             <div class="field">
@@ -2341,6 +2350,7 @@ DASHBOARD_HTML = """<!DOCTYPE html>
         document.getElementById("at-cfg-enabled").value = (cfg.autotrade_enabled ?? enabled) ? "true" : "false";
         document.getElementById("at-cfg-second-only").value = (cfg.autotrade_only_second_order ?? acfg.autotrade_only_second_order ?? true) ? "true" : "false";
         document.getElementById("at-cfg-block-diffusion").value = (cfg.autotrade_block_diffusion ?? acfg.autotrade_block_diffusion ?? true) ? "true" : "false";
+        document.getElementById("at-cfg-block-partial").value = (cfg.autotrade_block_partial_revenue ?? acfg.autotrade_block_partial_revenue ?? true) ? "true" : "false";
         const ordKrw = cfg.autotrade_order_amount_krw ?? acfg.autotrade_order_amount_krw ?? 1000000;
         document.getElementById("at-cfg-order-manwon").value = Math.max(10, Math.round(Number(ordKrw) / 10000));
         document.getElementById("at-cfg-max-pos").value = cfg.autotrade_max_positions ?? acfg.autotrade_max_positions ?? 4;
@@ -2805,6 +2815,7 @@ DASHBOARD_HTML = """<!DOCTYPE html>
         autotrade_enabled: document.getElementById("at-cfg-enabled").value === "true",
         autotrade_only_second_order: document.getElementById("at-cfg-second-only").value === "true",
         autotrade_block_diffusion: document.getElementById("at-cfg-block-diffusion").value === "true",
+        autotrade_block_partial_revenue: document.getElementById("at-cfg-block-partial").value === "true",
         autotrade_order_amount_krw: Math.round((isNaN(manwon) ? 100 : manwon) * 10000),
         autotrade_max_positions: parseInt(document.getElementById("at-cfg-max-pos").value, 10),
         autotrade_open_entry_time: document.getElementById("at-cfg-open-time").value.trim() || "09:08",

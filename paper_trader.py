@@ -58,6 +58,7 @@ DEFAULT_DAILY_MAX_LOSS_PCT = 3.0
 DEFAULT_PREMARKET_QUEUE_LIMIT = 12
 DEFAULT_PREMARKET_MAX_DROP_PCT = 10.0
 DEFAULT_BLOCK_DIFFUSION = True
+DEFAULT_BLOCK_PARTIAL_REVENUE = True
 
 BUY_FEE_RATE = 0.00015
 SELL_FEE_AND_TAX_RATE = 0.00195
@@ -202,6 +203,15 @@ def resolve_autotrade_config(
         bd_env = (os.getenv("AUTOTRADE_BLOCK_DIFFUSION") or ("true" if DEFAULT_BLOCK_DIFFUSION else "false")).strip().lower()
         block_diffusion = bd_env not in ("0", "false", "no", "off")
 
+    if cfg.get("autotrade_block_partial_revenue") is not None:
+        block_partial_rev = bool(cfg["autotrade_block_partial_revenue"])
+    else:
+        bp_env = (
+            os.getenv("AUTOTRADE_BLOCK_PARTIAL_REVENUE")
+            or ("true" if DEFAULT_BLOCK_PARTIAL_REVENUE else "false")
+        ).strip().lower()
+        block_partial_rev = bp_env not in ("0", "false", "no", "off")
+
     if cfg.get("autotrade_eod_exit_enabled") is not None:
         eod_enabled = bool(cfg["autotrade_eod_exit_enabled"])
     else:
@@ -322,6 +332,7 @@ def resolve_autotrade_config(
         "autotrade_enabled": enabled,
         "autotrade_only_second_order": only_2nd,
         "autotrade_block_diffusion": block_diffusion,
+        "autotrade_block_partial_revenue": block_partial_rev,
         "autotrade_order_amount_krw": max(100_000, min(50_000_000, order_amt)),
         "autotrade_max_positions": max(1, min(15, max_pos)),
         "autotrade_min_change_pct": round(max(-15.0, min(15.0, min_chg)), 1),
@@ -496,17 +507,20 @@ def check_substitute_laggard_guard(
     *,
     max_change_pct: float = DEFAULT_ENTRY_MAX_CHANGE_PCT,
     block_diffusion: bool = DEFAULT_BLOCK_DIFFUSION,
+    block_partial_revenue: bool = DEFAULT_BLOCK_PARTIAL_REVENUE,
 ) -> tuple[bool, str]:
     """대리 소외주(확산·주변주) 추격 진입 차단 가드:
     1) 동일 알림 내 '핵심' 2차 후보가 1개 이상 존재하는데 모두 진입 불가였을 때,
        후순위 '확산' 주변주를 대리 매수하지 않는다.
     2) block_diffusion=True(기본)이면 동일 알림에 '핵심' 후보가 없는 '2차 파급(확산)' 단독 진입도 차단한다.
-    3) 동일 알림 내 2차 파급 선도주가 이미 진입 상한(> max_change_pct)을 돌파했거나 상한가 잠김일 때,
+    3) block_partial_revenue=True(기본)이면 2차 핵심/일반 중 간접 연관('부분연관') 종목 진입도 차단한다.
+    4) 동일 알림 내 2차 파급 선도주가 이미 진입 상한(> max_change_pct)을 돌파했거나 상한가 잠김일 때,
        비핵심 주변주('확산'·일반 '2차') 대리 진입 및 역행 하락(< 0%) 소외주 진입을 차단한다.
-    - '1차 직접' 종목만 급등하고 '2차 파급(핵심)'이 미반영인 구간은 본 봇의 핵심 알파 구간이므로 허용한다.
+    - '1차 직접' 종목만 급등하고 '2차 파급(핵심)·본업직결'이 미반영인 구간은 본 봇의 핵심 알파 구간이므로 허용한다.
     """
     cand_code = str(candidate.get("code") or "").strip().zfill(6)
     tier = str(candidate.get("order_tier") or "").strip()
+    rev = str(candidate.get("revenue_link") or "").strip()
     is_core = "핵심" in tier
     is_diffusion = "확산" in tier
     has_any_core = any(
@@ -518,6 +532,8 @@ def check_substitute_laggard_guard(
         return True, f"핵심후보 미체결 시 확산주 대리매수 금지({tier})"
     if is_diffusion and block_diffusion:
         return True, f"2차 확산 단독 종목 자동매수 차단({tier})"
+    if not is_diffusion and block_partial_revenue and rev == "부분연관":
+        return True, f"2차 부분연관 종목 자동매수 차단({tier or '2차 파급'}·부분연관)"
 
     overheated_peers: list[str] = []
     overheated_core_peers: list[str] = []
@@ -1068,17 +1084,22 @@ class PaperAutoTrader:
                         quotes,
                         max_change_pct=float(cfg["autotrade_max_change_pct"]),
                         block_diffusion=bool(cfg.get("autotrade_block_diffusion", DEFAULT_BLOCK_DIFFUSION)),
+                        block_partial_revenue=bool(
+                            cfg.get("autotrade_block_partial_revenue", DEFAULT_BLOCK_PARTIAL_REVENUE)
+                        ),
                     )
                     if sub_blocked:
+                        is_partial_skip = "부분연관 종목 자동매수 차단" in sub_reason
                         logger.info(
-                            "[모의자동매매] 대리 소외주 진입 차단: %s(%s) — %s",
+                            "[모의자동매매] %s: %s(%s) — %s",
+                            "부분연관 진입 차단" if is_partial_skip else "대리 소외주 진입 차단",
                             st.get("name") or code, code, sub_reason,
                         )
                         if trace is not None:
                             trace.emit({
                                 "ts": ref.isoformat(),
                                 "type": "paper_trade_event",
-                                "action": "skip_substitute",
+                                "action": "skip_partial_revenue" if is_partial_skip else "skip_substitute",
                                 "code": code,
                                 "name": str(st.get("name") or code),
                                 "theme_key": theme_key,
@@ -1107,6 +1128,9 @@ class PaperAutoTrader:
             if self._is_premarket_queue_hours(ref, open_entry_time=cfg["autotrade_open_entry_time"]):
                 max_drop_pct = float(cfg.get("autotrade_premarket_max_drop_pct") or 0.0)
                 block_diffusion = bool(cfg.get("autotrade_block_diffusion", DEFAULT_BLOCK_DIFFUSION))
+                block_partial_rev = bool(
+                    cfg.get("autotrade_block_partial_revenue", DEFAULT_BLOCK_PARTIAL_REVENUE)
+                )
                 has_any_core = any(
                     "핵심" in str(s.get("order_tier") or "") and is_second_order_candidate(s)
                     for s in ranked
@@ -1136,6 +1160,24 @@ class PaperAutoTrader:
                                     "theme_key": theme_key,
                                     "reason": reason,
                                 })
+                        continue
+                    cand_rev = str(cand.get("revenue_link") or "").strip()
+                    if "확산" not in cand_tier and block_partial_rev and cand_rev == "부분연관":
+                        reason = f"장전 대기열 2차 부분연관 종목 차단({cand_tier or '2차 파급'}·부분연관)"
+                        logger.info(
+                            "[모의자동매매] 부분연관 종목 장전 대기열 제외: %s(%s) — %s",
+                            cand.get("name") or c_code, c_code, reason,
+                        )
+                        if trace is not None:
+                            trace.emit({
+                                "ts": ref.isoformat(),
+                                "type": "paper_trade_event",
+                                "action": "skip_partial_revenue",
+                                "code": c_code,
+                                "name": str(cand.get("name") or c_code),
+                                "theme_key": theme_key,
+                                "reason": reason,
+                            })
                         continue
                     q_pre = quotes.get(c_code)
                     if (

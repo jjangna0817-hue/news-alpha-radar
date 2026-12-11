@@ -4435,6 +4435,137 @@ class TestPatch20261208OpenCapAndBackfillRetry(unittest.TestCase):
                 self.assertEqual(len(calls), 3)  # 성공 후 추가 시도 없음
 
 
+class TestPatch20261211PartialRevenueAndMidLock(unittest.TestCase):
+    """v2026.12.11-p4: 2차 핵심 중 부분연관 자동매수 차단 + 고점 +4.0%→+1.5% 중간 이익잠금."""
+
+    @staticmethod
+    def _q(code: str, price: int, chg_pct: float) -> radar.StockQuote:
+        return radar.StockQuote(
+            code, price, int(price * chg_pct / 100), chg_pct, 300000, "OPEN", "", trading_value=20_000_000_000
+        )
+
+    def test_block_partial_revenue_intraday_premarket_report_and_toggle(self) -> None:
+        import paper_trader
+        import report_sync
+
+        t_pre = datetime(2026, 12, 11, 8, 30, tzinfo=KST)
+        t_mid = datetime(2026, 12, 11, 9, 31, tzinfo=KST)
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_dir = Path(tmp)
+            trace = radar.TraceLogger(tmp_dir / "trace.jsonl")
+            trader = paper_trader.PaperAutoTrader(tmp_dir, tmp_dir)
+
+            self.assertTrue(paper_trader.resolve_autotrade_config()["autotrade_block_partial_revenue"])
+
+            # 1) Premarket 2nd-order core with 부분연관 (대원미디어/기아/맥쿼리인프라 case): blocked from queue!
+            r_pre = trader.on_alert_candidates(
+                alert_ts=t_pre,
+                theme_key="콘텐츠_중국수출재개",
+                sector="엔터·미디어",
+                title="한중 FTA 타결 콘텐츠 기대",
+                catalyst_score=8.2,
+                stocks=[{"code": "048910", "name": "대원미디어", "direction": "상승수혜", "order_tier": "2차 파급(핵심)", "revenue_link": "부분연관"}],
+                quotes={"048910": self._q("048910", 8090, 0.0)},
+                daemon_mode=True,
+                trace=trace,
+            )
+            self.assertIsNone(r_pre)
+            self.assertEqual(trader.load_account(t_pre)["pending_open_entries"], [])
+
+            # 07:50 digest lossless-fallback ('검토필요') is NOT '부분연관', so it remains queueable
+            r_fallback = trader.on_alert_candidates(
+                alert_ts=t_pre + timedelta(minutes=1),
+                theme_key="방산수출_폴백",
+                sector="방산",
+                title="방산 무손실 폴백",
+                catalyst_score=8.4,
+                stocks=[{"code": "079550", "name": "LIG디펜스앤에어로스페이스", "direction": "상승수혜", "order_tier": "2차 파급(핵심)", "revenue_link": "검토필요"}],
+                quotes={"079550": self._q("079550", 200000, 0.0)},
+                daemon_mode=True,
+                trace=trace,
+            )
+            self.assertIsNotNone(r_fallback)
+            assert r_fallback is not None
+            self.assertEqual(r_fallback["action"], "queued_for_open")
+
+            radar.PerformanceTracker(tmp_dir / "performance.jsonl").record_alert(
+                alert_ts=t_mid,
+                theme_key="중동에너지수송확대",
+                sector="조선·해운·물류",
+                title="중동 수송 회의",
+                catalyst_score=8.2,
+                window="market",
+                stocks=[{"code": "009540", "name": "HD한국조선해양", "direction": "상승수혜", "order_tier": "2차 파급(핵심)", "revenue_link": "부분연관"}],
+                quotes={"009540": self._q("009540", 259000, -0.38)},
+            )
+
+            with mock.patch.object(report_sync, "try_background_github_sync"):
+                # 2) Intraday 2nd-order core with 부분연관 (HD한국조선해양/뷰노 case): blocked by default!
+                r_mid_blocked = trader.on_alert_candidates(
+                    alert_ts=t_mid,
+                    theme_key="중동에너지수송확대",
+                    sector="조선·해운·물류",
+                    title="중동 수송 회의",
+                    catalyst_score=8.2,
+                    stocks=[{"code": "009540", "name": "HD한국조선해양", "direction": "상승수혜", "order_tier": "2차 파급(핵심)", "revenue_link": "부분연관"}],
+                    quotes={"009540": self._q("009540", 259000, -0.38)},
+                    daemon_mode=True,
+                    trace=trace,
+                )
+                self.assertIsNone(r_mid_blocked)
+
+                # 3) Overheated 본업직결 peer (+3.8%) + calm 부분연관 peer (+0.4%): 부분연관 substitute buy also blocked!
+                r_sub_blocked = trader.on_alert_candidates(
+                    alert_ts=t_mid + timedelta(minutes=1),
+                    theme_key="의료AI_글로벌확대",
+                    sector="바이오·의료기기",
+                    title="의료AI 마켓플레이스 입점",
+                    catalyst_score=8.5,
+                    stocks=[
+                        {"code": "328130", "name": "루닛", "direction": "상승수혜", "order_tier": "2차 파급(핵심)", "revenue_link": "본업직결"},
+                        {"code": "338220", "name": "뷰노", "direction": "상승수혜", "order_tier": "2차 파급(핵심)", "revenue_link": "부분연관"},
+                    ],
+                    quotes={
+                        "328130": self._q("328130", 52000, 3.8),
+                        "338220": self._q("338220", 7280, 0.4),
+                    },
+                    daemon_mode=True,
+                    trace=trace,
+                )
+                self.assertIsNone(r_sub_blocked)
+
+                # 4) Instant rollback via autotrade_block_partial_revenue=False re-allows 부분연관 core entry
+                r_override = trader.on_alert_candidates(
+                    alert_ts=t_mid + timedelta(minutes=2),
+                    theme_key="중동에너지수송확대",
+                    sector="조선·해운·물류",
+                    title="부분연관 토글 해제 테스트",
+                    catalyst_score=8.2,
+                    stocks=[{"code": "009540", "name": "HD한국조선해양", "direction": "상승수혜", "order_tier": "2차 파급(핵심)", "revenue_link": "부분연관"}],
+                    quotes={"009540": self._q("009540", 259000, -0.38)},
+                    runtime_cfg={"autotrade_block_partial_revenue": False},
+                    daemon_mode=True,
+                    trace=trace,
+                )
+                self.assertIsNotNone(r_override)
+                assert r_override is not None
+                self.assertEqual(r_override["action"], "bought")
+
+            # Verify report skip hint & funnel counter when partial-revenue block is enabled (default)
+            funnel = report_sync._summarize_traces_for_date(tmp_dir, "2026-12-11")
+            self.assertEqual(funnel["partial_revenue_blocked"], 3)
+            hint = report_sync._infer_skip_reason(
+                {"direction": "상승수혜", "order_tier": "2차 파급(핵심)", "revenue_link": "부분연관", "buyable": True, "alert_change_pct": -0.38},
+                paper_trader.resolve_autotrade_config(),
+            )
+            self.assertEqual(hint, "2차 부분연관 제외(2차 파급(핵심)·부분연관)")
+            bundle = report_sync.build_analytics_bundle(tmp_dir, tmp_dir, target_date="2026-12-11", now=t_mid + timedelta(minutes=5))
+            self.assertTrue(bundle["config_snapshot"]["autotrade_block_partial_revenue"])
+            md = report_sync.format_ai_feedback_markdown(bundle)
+            self.assertIn("본업직결전용(부분연관차단)", md)
+            self.assertIn("부분연관 매수 차단 3건", md)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
 
