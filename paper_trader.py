@@ -50,6 +50,8 @@ DEFAULT_TRAILING_STOP_PCT = 2.0
 DEFAULT_STOP_LOSS_PCT = 3.0
 DEFAULT_BREAKEVEN_TRIGGER_PCT = 3.0
 DEFAULT_BREAKEVEN_FLOOR_PCT = 0.3
+DEFAULT_MID_LOCK_TRIGGER_PCT = 4.0
+DEFAULT_MID_LOCK_FLOOR_PCT = 1.5
 DEFAULT_OPEN_ENTRY_TIME = "09:08"
 DEFAULT_ENTRY_CUTOFF_TIME = "14:00"
 DEFAULT_EOD_EXIT_ENABLED = True
@@ -58,6 +60,7 @@ DEFAULT_DAILY_MAX_LOSS_PCT = 3.0
 DEFAULT_PREMARKET_QUEUE_LIMIT = 12
 DEFAULT_PREMARKET_MAX_DROP_PCT = 10.0
 DEFAULT_BLOCK_DIFFUSION = True
+DEFAULT_BLOCK_PARTIAL_REVENUE = True
 
 BUY_FEE_RATE = 0.00015
 SELL_FEE_AND_TAX_RATE = 0.00195
@@ -202,6 +205,15 @@ def resolve_autotrade_config(
         bd_env = (os.getenv("AUTOTRADE_BLOCK_DIFFUSION") or ("true" if DEFAULT_BLOCK_DIFFUSION else "false")).strip().lower()
         block_diffusion = bd_env not in ("0", "false", "no", "off")
 
+    if cfg.get("autotrade_block_partial_revenue") is not None:
+        block_partial_rev = bool(cfg["autotrade_block_partial_revenue"])
+    else:
+        bp_env = (
+            os.getenv("AUTOTRADE_BLOCK_PARTIAL_REVENUE")
+            or ("true" if DEFAULT_BLOCK_PARTIAL_REVENUE else "false")
+        ).strip().lower()
+        block_partial_rev = bp_env not in ("0", "false", "no", "off")
+
     if cfg.get("autotrade_eod_exit_enabled") is not None:
         eod_enabled = bool(cfg["autotrade_eod_exit_enabled"])
     else:
@@ -299,6 +311,25 @@ def resolve_autotrade_config(
     be_floor_pct = round(max(-5.0, min(10.0, be_floor_pct)), 1)
     if be_trigger_pct > 0.0 and be_floor_pct >= be_trigger_pct:
         be_floor_pct = round(max(-5.0, be_trigger_pct - 0.5), 1)
+    mid_trigger_pct = max(
+        0.0,
+        abs(
+            float(
+                cfg["autotrade_mid_lock_trigger_pct"]
+                if cfg.get("autotrade_mid_lock_trigger_pct") is not None
+                else radar._env_float("AUTOTRADE_MID_LOCK_TRIGGER_PCT", DEFAULT_MID_LOCK_TRIGGER_PCT)
+            )
+        ),
+    )
+    mid_floor_pct = float(
+        cfg["autotrade_mid_lock_floor_pct"]
+        if cfg.get("autotrade_mid_lock_floor_pct") is not None
+        else radar._env_float("AUTOTRADE_MID_LOCK_FLOOR_PCT", DEFAULT_MID_LOCK_FLOOR_PCT)
+    )
+    mid_trigger_pct = round(min(25.0, mid_trigger_pct), 1)
+    mid_floor_pct = round(max(-5.0, min(15.0, mid_floor_pct)), 1)
+    if mid_trigger_pct > 0.0 and mid_floor_pct >= mid_trigger_pct:
+        mid_floor_pct = round(max(-5.0, mid_trigger_pct - 0.5), 1)
     min_tv_eok = max(
         0.0,
         float(
@@ -322,6 +353,7 @@ def resolve_autotrade_config(
         "autotrade_enabled": enabled,
         "autotrade_only_second_order": only_2nd,
         "autotrade_block_diffusion": block_diffusion,
+        "autotrade_block_partial_revenue": block_partial_rev,
         "autotrade_order_amount_krw": max(100_000, min(50_000_000, order_amt)),
         "autotrade_max_positions": max(1, min(15, max_pos)),
         "autotrade_min_change_pct": round(max(-15.0, min(15.0, min_chg)), 1),
@@ -332,6 +364,8 @@ def resolve_autotrade_config(
         "autotrade_stop_loss_pct": round(max(0.5, min(20.0, sl_pct)), 1),
         "autotrade_breakeven_trigger_pct": be_trigger_pct,
         "autotrade_breakeven_floor_pct": be_floor_pct,
+        "autotrade_mid_lock_trigger_pct": mid_trigger_pct,
+        "autotrade_mid_lock_floor_pct": mid_floor_pct,
         "autotrade_open_entry_time": f"{oh:02d}:{om:02d}",
         "autotrade_entry_cutoff_time": f"{ch:02d}:{cm:02d}",
         "autotrade_eod_exit_enabled": eod_enabled,
@@ -496,17 +530,20 @@ def check_substitute_laggard_guard(
     *,
     max_change_pct: float = DEFAULT_ENTRY_MAX_CHANGE_PCT,
     block_diffusion: bool = DEFAULT_BLOCK_DIFFUSION,
+    block_partial_revenue: bool = DEFAULT_BLOCK_PARTIAL_REVENUE,
 ) -> tuple[bool, str]:
     """대리 소외주(확산·주변주) 추격 진입 차단 가드:
     1) 동일 알림 내 '핵심' 2차 후보가 1개 이상 존재하는데 모두 진입 불가였을 때,
        후순위 '확산' 주변주를 대리 매수하지 않는다.
     2) block_diffusion=True(기본)이면 동일 알림에 '핵심' 후보가 없는 '2차 파급(확산)' 단독 진입도 차단한다.
-    3) 동일 알림 내 2차 파급 선도주가 이미 진입 상한(> max_change_pct)을 돌파했거나 상한가 잠김일 때,
+    3) block_partial_revenue=True(기본)이면 2차 핵심/일반 중 간접 연관('부분연관') 종목 진입도 차단한다.
+    4) 동일 알림 내 2차 파급 선도주가 이미 진입 상한(> max_change_pct)을 돌파했거나 상한가 잠김일 때,
        비핵심 주변주('확산'·일반 '2차') 대리 진입 및 역행 하락(< 0%) 소외주 진입을 차단한다.
-    - '1차 직접' 종목만 급등하고 '2차 파급(핵심)'이 미반영인 구간은 본 봇의 핵심 알파 구간이므로 허용한다.
+    - '1차 직접' 종목만 급등하고 '2차 파급(핵심)·본업직결'이 미반영인 구간은 본 봇의 핵심 알파 구간이므로 허용한다.
     """
     cand_code = str(candidate.get("code") or "").strip().zfill(6)
     tier = str(candidate.get("order_tier") or "").strip()
+    rev = str(candidate.get("revenue_link") or "").strip()
     is_core = "핵심" in tier
     is_diffusion = "확산" in tier
     has_any_core = any(
@@ -518,6 +555,8 @@ def check_substitute_laggard_guard(
         return True, f"핵심후보 미체결 시 확산주 대리매수 금지({tier})"
     if is_diffusion and block_diffusion:
         return True, f"2차 확산 단독 종목 자동매수 차단({tier})"
+    if not is_diffusion and block_partial_revenue and rev == "부분연관":
+        return True, f"2차 부분연관 종목 자동매수 차단({tier or '2차 파급'}·부분연관)"
 
     overheated_peers: list[str] = []
     overheated_core_peers: list[str] = []
@@ -850,6 +889,7 @@ class PaperAutoTrader:
             "highest_price": fill_price,
             "peak_ret_pct": 0.0,
             "breakeven_armed": False,
+            "mid_lock_armed": False,
             "trailing_armed": False,
             "entry_change_pct": round(chg, 2),
             "entry_ts": now_dt.isoformat(),
@@ -1068,17 +1108,22 @@ class PaperAutoTrader:
                         quotes,
                         max_change_pct=float(cfg["autotrade_max_change_pct"]),
                         block_diffusion=bool(cfg.get("autotrade_block_diffusion", DEFAULT_BLOCK_DIFFUSION)),
+                        block_partial_revenue=bool(
+                            cfg.get("autotrade_block_partial_revenue", DEFAULT_BLOCK_PARTIAL_REVENUE)
+                        ),
                     )
                     if sub_blocked:
+                        is_partial_skip = "부분연관 종목 자동매수 차단" in sub_reason
                         logger.info(
-                            "[모의자동매매] 대리 소외주 진입 차단: %s(%s) — %s",
+                            "[모의자동매매] %s: %s(%s) — %s",
+                            "부분연관 진입 차단" if is_partial_skip else "대리 소외주 진입 차단",
                             st.get("name") or code, code, sub_reason,
                         )
                         if trace is not None:
                             trace.emit({
                                 "ts": ref.isoformat(),
                                 "type": "paper_trade_event",
-                                "action": "skip_substitute",
+                                "action": "skip_partial_revenue" if is_partial_skip else "skip_substitute",
                                 "code": code,
                                 "name": str(st.get("name") or code),
                                 "theme_key": theme_key,
@@ -1107,6 +1152,9 @@ class PaperAutoTrader:
             if self._is_premarket_queue_hours(ref, open_entry_time=cfg["autotrade_open_entry_time"]):
                 max_drop_pct = float(cfg.get("autotrade_premarket_max_drop_pct") or 0.0)
                 block_diffusion = bool(cfg.get("autotrade_block_diffusion", DEFAULT_BLOCK_DIFFUSION))
+                block_partial_rev = bool(
+                    cfg.get("autotrade_block_partial_revenue", DEFAULT_BLOCK_PARTIAL_REVENUE)
+                )
                 has_any_core = any(
                     "핵심" in str(s.get("order_tier") or "") and is_second_order_candidate(s)
                     for s in ranked
@@ -1136,6 +1184,24 @@ class PaperAutoTrader:
                                     "theme_key": theme_key,
                                     "reason": reason,
                                 })
+                        continue
+                    cand_rev = str(cand.get("revenue_link") or "").strip()
+                    if "확산" not in cand_tier and block_partial_rev and cand_rev == "부분연관":
+                        reason = f"장전 대기열 2차 부분연관 종목 차단({cand_tier or '2차 파급'}·부분연관)"
+                        logger.info(
+                            "[모의자동매매] 부분연관 종목 장전 대기열 제외: %s(%s) — %s",
+                            cand.get("name") or c_code, c_code, reason,
+                        )
+                        if trace is not None:
+                            trace.emit({
+                                "ts": ref.isoformat(),
+                                "type": "paper_trade_event",
+                                "action": "skip_partial_revenue",
+                                "code": c_code,
+                                "name": str(cand.get("name") or c_code),
+                                "theme_key": theme_key,
+                                "reason": reason,
+                            })
                         continue
                     q_pre = quotes.get(c_code)
                     if (
@@ -1355,6 +1421,12 @@ class PaperAutoTrader:
                 if cfg.get("autotrade_breakeven_floor_pct") is not None
                 else DEFAULT_BREAKEVEN_FLOOR_PCT
             )
+            mid_trigger_pct = float(cfg.get("autotrade_mid_lock_trigger_pct") or 0.0)
+            mid_floor_pct = float(
+                cfg["autotrade_mid_lock_floor_pct"]
+                if cfg.get("autotrade_mid_lock_floor_pct") is not None
+                else DEFAULT_MID_LOCK_FLOOR_PCT
+            )
 
             for code in list((account.get("positions") or {}).keys()):
                 pos = account["positions"][code]
@@ -1388,6 +1460,14 @@ class PaperAutoTrader:
                         pos["name"], code, peak_ret_pct, be_trigger_pct, be_floor_pct,
                     )
 
+                if mid_trigger_pct > 0.0 and not pos.get("mid_lock_armed") and peak_ret_pct >= mid_trigger_pct:
+                    pos["mid_lock_armed"] = True
+                    dirty = True
+                    logger.info(
+                        "[모의자동매매] 중간 이익잠금 가동: %s(%s) 고점 +%.2f%% (기준 +%.1f%% → 잠금선 %+.1f%%)",
+                        pos["name"], code, peak_ret_pct, mid_trigger_pct, mid_floor_pct,
+                    )
+
                 if not pos.get("trailing_armed") and peak_ret_pct >= tp_pct:
                     pos["trailing_armed"] = True
                     dirty = True
@@ -1406,6 +1486,8 @@ class PaperAutoTrader:
                     lock_floor = max(0.5, tp_pct - trail_pct)
                     if pullback_pct >= trail_pct or cur_ret_pct <= lock_floor:
                         exit_reason = f"트레일링 익절(고점 +{peak_ret_pct:.1f}% → {cur_ret_pct:+.1f}%)"
+                elif mid_trigger_pct > 0.0 and pos.get("mid_lock_armed") and cur_ret_pct <= mid_floor_pct:
+                    exit_reason = f"중간이익잠금 청산(고점 +{peak_ret_pct:.1f}% → {cur_ret_pct:+.1f}%)"
                 elif be_trigger_pct > 0.0 and pos.get("breakeven_armed") and cur_ret_pct <= be_floor_pct:
                     exit_reason = f"본전보호 청산(고점 +{peak_ret_pct:.1f}% → {cur_ret_pct:+.1f}%)"
 
